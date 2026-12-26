@@ -1,0 +1,426 @@
+//! The procd worker owns its table, its child and exactly the policy routes
+//! recorded in the private runtime directory. Never flush fw4 or other PBR.
+use crate::config::{valid_device, Config, Result, Udp};
+use crate::ports::Listeners;
+use crate::rules::{self, MARK, PRIORITY, ROUTE};
+use crate::system::{self as sys, exec, output, path, write};
+use serde_json::{json, Value};
+use signal_hook::{
+    consts::{SIGCHLD, SIGINT, SIGTERM},
+    iterator::Signals,
+};
+use std::{
+    fs,
+    path::Path,
+    process::Child,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const NFT_ERR: &str = "无法加载 nftables 规则，请检查 firewall4、nft-nat 和 nft-fib。";
+const TPROXY_ERR: &str =
+    "当前固件无法使用 UDP TProxy。请安装与内核匹配的 kmod-nft-tproxy，或改为阻止 UDP。";
+const ROUTE_ERR: &str = "无法创建 UDP 策略路由，请检查路由表 163 和优先级 10942 是否冲突。";
+const LOCK_ERR: &str = "断线保护未能加载，请检查 nftables 和同名的 phoneproxy_lock 表。";
+const PORT_ERR: &str = "代理端口已被占用，请检查 17941、17942 和 17953。";
+const BIND_ERR: &str = "Mihomo 未能绑定所有监听端口，请检查内核、内存和端口。";
+const EXIT_ERR: &str = "Mihomo 已退出，等待服务恢复。";
+const INIT: &str = "/etc/init.d/phoneproxy";
+
+fn nft(file: &Path, check: bool) -> bool {
+    let Some(name) = file.to_str() else {
+        return false;
+    };
+    if check {
+        exec("nft", &["-c", "-f", name])
+    } else {
+        exec("nft", &["-f", name])
+    }
+}
+fn table(name: &str) -> bool {
+    exec("nft", &["list", "table", "inet", name])
+}
+fn delete_owned(marker: &str, name: &str) -> bool {
+    if !path(marker).exists() {
+        return true;
+    }
+    if !exec("nft", &["delete", "table", "inet", name]) && table(name) {
+        return false;
+    }
+    sys::remove(marker);
+    true
+}
+
+fn install_owned(marker: &str, name: &str, file: &Path) -> Result<()> {
+    if !path(marker).exists() && table(name) {
+        return Err("同名防火墙表已存在，未覆盖现有规则。");
+    }
+    if !nft(file, false) {
+        return Err(NFT_ERR);
+    }
+    if let Err(e) = write(&path(marker), b"owned\n") {
+        exec("nft", &["delete", "table", "inet", name]);
+        return Err(e);
+    }
+    Ok(())
+}
+pub fn unprotect() -> Result<()> {
+    if !delete_owned("owns_lock", rules::LOCK) {
+        return Err(LOCK_ERR);
+    }
+    for f in ["block.nft", "mihomo"] {
+        sys::remove(f);
+    }
+    Ok(())
+}
+pub fn protect() -> Result<()> {
+    let c = sys::load()?;
+    if !c.enabled || !c.protect {
+        if !delete_owned("owns_lock", rules::LOCK) {
+            return Err(LOCK_ERR);
+        }
+        return Ok(());
+    }
+    let file = path("block.nft");
+    write(&file, rules::protection(&c).as_bytes())?;
+    install_owned("owns_lock", rules::LOCK, &file).map_err(|_| LOCK_ERR)
+}
+
+fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
+    sys::private_dir(dir)?;
+    write(
+        &dir.join("config.yaml"),
+        &serde_json::to_vec(&c.mihomo()?).map_err(|_| sys::WRITE_ERROR)?,
+    )?;
+    let guard = dir.join("guard.nft");
+    let active = dir.join("active.nft");
+    write(&guard, rules::traffic(c, true).as_bytes())?;
+    write(&active, rules::traffic(c, false).as_bytes())?;
+    if !nft(&guard, true) {
+        return Err(NFT_ERR);
+    }
+    if !nft(&active, true) {
+        return Err(if c.udp == Udp::Proxy {
+            TPROXY_ERR
+        } else {
+            NFT_ERR
+        });
+    }
+    if c.protect {
+        let lock = dir.join("block.nft");
+        write(&lock, rules::protection(c).as_bytes())?;
+        if !nft(&lock, true) {
+            return Err(LOCK_ERR);
+        }
+    }
+    let core = sys::ensure_core()?;
+    sys::test_core(&core, dir)?;
+    Ok(core)
+}
+
+pub fn preflight(c: &Config) -> Result<()> {
+    if !Path::new("/sys/class/net").join(&c.device).is_dir() {
+        return Err("所选入站设备不存在，请刷新列表。");
+    }
+    let result = prepare(c, &path("check"));
+    sys::remove("check/config.yaml");
+    result.map(|_| ())
+}
+
+fn ip_rule(af: &str, op: &str, dev: &str) -> bool {
+    exec(
+        "ip",
+        &[
+            af, "rule", op, "pref", PRIORITY, "iif", dev, "fwmark", MARK, "table", ROUTE,
+        ],
+    )
+}
+fn ip_route(af: &str, op: &str) -> bool {
+    exec(
+        "ip",
+        &[
+            af, "route", op, "local", "default", "dev", "lo", "table", ROUTE,
+        ],
+    )
+}
+fn conflict(rules: &str) -> bool {
+    rules.lines().any(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        words.first().and_then(|p| p.strip_suffix(':')) == Some(PRIORITY)
+            || words
+                .windows(2)
+                .any(|w| matches!(w[0], "lookup" | "table") && w[1] == ROUTE)
+    })
+}
+fn add_routes(dev: &str) -> Result<()> {
+    for f in ["4", "6"] {
+        if f == "6" && !Path::new("/proc/net/if_inet6").exists() {
+            continue;
+        }
+        let af = format!("-{f}");
+        if output("ip", &[&af, "route", "show", "table", ROUTE])
+            .is_some_and(|r| !r.trim().is_empty())
+            || conflict(&output("ip", &[&af, "rule", "show"]).ok_or(ROUTE_ERR)?)
+        {
+            return Err(ROUTE_ERR);
+        }
+        if !ip_route(&af, "add") {
+            return Err(ROUTE_ERR);
+        }
+        if write(&path(&format!("route{f}")), b"lo").is_err() {
+            ip_route(&af, "del");
+            return Err(sys::WRITE_ERROR);
+        }
+        if !ip_rule(&af, "add", dev) {
+            return Err(ROUTE_ERR);
+        }
+        if write(&path(&format!("rule{f}")), dev.as_bytes()).is_err() {
+            ip_rule(&af, "del", dev);
+            return Err(sys::WRITE_ERROR);
+        }
+    }
+    Ok(())
+}
+fn clear_routes() {
+    for f in ["4", "6"] {
+        let af = format!("-{f}");
+        let rule = format!("rule{f}");
+        let route = format!("route{f}");
+        let dev = sys::text(&rule);
+        if valid_device(&dev) {
+            ip_rule(&af, "del", &dev);
+            sys::remove(&rule);
+        }
+        if path(&route).exists() {
+            ip_route(&af, "del");
+            sys::remove(&route);
+        }
+    }
+}
+
+fn is_core(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let expected = path("live/config.yaml");
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|argv| {
+        argv.split(|b| *b == 0)
+            .any(|arg| arg == expected.as_os_str().as_encoded_bytes())
+    })
+}
+fn core_pid() -> Option<u32> {
+    sys::text("pid").parse().ok().filter(|&pid| is_core(pid))
+}
+fn terminate(pid: u32) {
+    if pid > 1 && pid <= i32::MAX as u32 {
+        // SAFETY: this is a positive PID of our child or a verified orphan.
+        unsafe {
+            libc::kill(pid as i32, SIGTERM);
+        }
+    }
+}
+fn cleanup() -> Result<()> {
+    if let Some(pid) = core_pid() {
+        terminate(pid);
+        for _ in 0..30 {
+            if !is_core(pid) {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        if is_core(pid) {
+            return Err("旧版代理进程仍在运行，请稍后重试。");
+        }
+    }
+    let gone = delete_owned("owns_table", rules::TABLE);
+    clear_routes();
+    for f in [
+        "pid",
+        "live/config.yaml",
+        "live/active.nft",
+        "live/guard.nft",
+        "live/block.nft",
+    ] {
+        sys::remove(f);
+    }
+    if !gone {
+        return Err(NFT_ERR);
+    }
+    Ok(())
+}
+
+pub fn stopped() -> Result<()> {
+    let _lock = sys::lock("worker.lock", true)?;
+    cleanup()?;
+    sys::state("stopped")
+}
+
+fn stop_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    terminate(child.id());
+    for _ in 0..40 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn supervise(signals: &mut Signals, required: &[u16], child: &mut Child) -> Result<()> {
+    write(&path("pid"), child.id().to_string().as_bytes())?;
+    let until = Instant::now() + Duration::from_secs(7);
+    loop {
+        if signals.pending().any(|s| s == SIGTERM || s == SIGINT) {
+            return Ok(());
+        }
+        if child.try_wait().map_err(|_| BIND_ERR)?.is_some() || Instant::now() > until {
+            return Err(BIND_ERR);
+        }
+        if Listeners::read(required).owned_by(required, child.id()) {
+            break;
+        }
+        sleep(Duration::from_millis(90));
+    }
+    if !nft(&path("live/active.nft"), false) {
+        return Err(NFT_ERR);
+    }
+    sys::state("running")?;
+    // Wait for SIGCHLD or a procd shutdown. No background polling loop.
+    for sig in signals.forever() {
+        if sig == SIGTERM || sig == SIGINT {
+            return Ok(());
+        }
+        if child.try_wait().map_err(|_| EXIT_ERR)?.is_some() {
+            return Err(EXIT_ERR);
+        }
+    }
+    Err(EXIT_ERR)
+}
+
+fn launch(signals: &mut Signals) -> Result<()> {
+    let c = sys::load()?;
+    if !c.enabled {
+        return Ok(());
+    }
+    let live = path("live");
+    let core = prepare(&c, &live)?;
+    let ports = rules::ports(&c);
+    if Listeners::read(&ports).busy() {
+        return Err(PORT_ERR);
+    }
+    if c.udp == Udp::Proxy {
+        add_routes(&c.device)?;
+    }
+    install_owned("owns_table", rules::TABLE, &live.join("guard.nft"))?;
+    if signals.pending().any(|s| s == SIGTERM || s == SIGINT) {
+        return Ok(());
+    }
+    let mut child = sys::core_command(&core, &live)
+        .spawn()
+        .map_err(|_| sys::CORE_ERROR)?;
+    let result = supervise(signals, &ports, &mut child);
+    stop_child(&mut child);
+    result
+}
+
+pub fn worker() -> Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGCHLD]).map_err(|_| "无法注册进程信号。")?;
+    let _lock = sys::lock("worker.lock", false)?;
+    sys::state("starting")?;
+    cleanup()?;
+    let result = launch(&mut signals);
+    cleanup()?;
+    if result.is_ok() {
+        sys::state("stopped")?;
+    }
+    result
+}
+
+pub fn failure(message: &str) {
+    let _ = write(&path("last-error"), message.as_bytes());
+    let _ = sys::state("error");
+    eprintln!("phoneproxy: {message}");
+}
+pub fn activate(c: &Config) -> std::result::Result<(), String> {
+    if !c.enabled {
+        if !exec(INIT, &["stop"]) {
+            return Err("无法停止代理服务。".into());
+        }
+        return Ok(());
+    }
+    if !exec(INIT, &["enable"]) || !exec(INIT, &["restart"]) {
+        return Err("无法启动 procd 服务。".into());
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        sleep(Duration::from_millis(100));
+        match sys::text("state").as_str() {
+            "running" => return Ok(()),
+            "error" => return Err(sys::text("last-error")),
+            _ => {}
+        }
+    }
+    Err("等待 Mihomo 启动超时。".into())
+}
+
+fn tproxy() -> bool {
+    if Path::new("/sys/module/nft_tproxy").exists() {
+        return true;
+    }
+    fs::read_dir("/lib/modules")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|dir| {
+            [
+                "nft_tproxy.ko",
+                "nft_tproxy.ko.gz",
+                "nft_tproxy.ko.zst",
+                "nft_tproxy.ko.xz",
+            ]
+            .iter()
+            .any(|p| dir.path().join(p).is_file())
+        })
+}
+
+pub fn status() -> Value {
+    let mut state = sys::text("state");
+    if state.is_empty() {
+        state = "stopped".into();
+    }
+    let mut error = if state == "error" {
+        sys::text("last-error")
+    } else {
+        String::new()
+    };
+    let want_lock = path("owns_lock").is_file();
+    let protected = want_lock && table(rules::LOCK);
+    let mut ruleset = String::new();
+    if state == "running" {
+        ruleset = output("nft", &["list", "table", "inet", rules::TABLE]).unwrap_or_default();
+        if core_pid().is_none() || !ruleset.contains("pp_tcp") || want_lock && !protected {
+            state = "lost".into();
+            error = "代理进程或规则已丢失，请重新应用。".into();
+        }
+    }
+    json!({"state":state,"error":error,"core":sys::core_path().unwrap_or_default(),
+        "counts":rules::counts(&ruleset),"protected":protected,"tproxy":tproxy(),
+        "backend":"rust","version":env!("CARGO_PKG_VERSION")})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn do_not_borrow_existing_rules() {
+        assert!(conflict("10942: from all lookup main"));
+        assert!(conflict("2000: from all lookup 163 "));
+        assert!(!conflict(
+            "109420: from all lookup 1630\\n32766: from all lookup main"
+        ));
+    }
+}

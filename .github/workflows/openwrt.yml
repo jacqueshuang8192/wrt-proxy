@@ -25,25 +25,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
+      - name: Set up Rust for native ARM64 and browser WebAssembly
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy --target aarch64-unknown-linux-musl,wasm32-unknown-unknown
+          echo 'RUSTUP_TOOLCHAIN=1.92.0' >> "$GITHUB_ENV"
 
       - name: Install ARM64 emulation and test tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-data openssh-client shellcheck
 
-      - name: Build and check the LuCI view
+      - name: Check Rust backend, importer and installer
         run: |
-          npm ci --ignore-scripts --no-fund --no-audit
-          npm run bundle
-          npm test
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
           sh -n 安装手机代理.command
           shellcheck -s sh 安装手机代理.command
-          shellcheck -s dash -e SC2034 root/etc/init.d/phoneproxy root/usr/share/phoneproxy/engine root/usr/libexec/rpcd/phoneproxy packaging/preinst-arm64 packaging/prerm packaging/postinst packaging/postrm
+          shellcheck -s dash -e SC2034 root/etc/init.d/phoneproxy packaging/preinst-arm64 packaging/prerm packaging/postinst packaging/postrm
 
       - name: Package and smoke test inside OpenWrt 25.12 and 24.10
         run: python3 -u tools/ci.py
@@ -121,7 +120,7 @@ jobs:
         run: |
           {
             echo '## 手机代理安装包'
-            echo '| 路由器使用的包管理器 | ARM64 内置 Mihomo | 已有 Mihomo |'
+            echo '| 路由器使用的包管理器 | ARM64 内置 Mihomo | ARM64 已有 Mihomo |'
             echo '| --- | --- | --- |'
             echo "| apk（OpenWrt 25.12） | [下载 APK]($APK) | [精简 APK]($LITE_APK) |"
             echo "| opkg（OpenWrt 24.10） | [下载 IPK]($IPK) | [精简 IPK]($LITE_IPK) |"

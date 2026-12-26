@@ -2,6 +2,6 @@
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 case "$(uname -m)" in
 	aarch64|arm64) ;;
-	*) echo '此包内置 ARM64 Mihomo，请改用 lite 包和适配本机的内核。' >&2; exit 1 ;;
+	*) echo '此包的 Rust 后端需要 ARM64，请使用匹配本机架构的安装包。' >&2; exit 1 ;;
 esac
 exit 0

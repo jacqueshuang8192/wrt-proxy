@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/importer", "crates/phoneproxy"]
+
+[workspace.package]
+version = "1.2.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+phoneproxy-common = { path = "crates/common" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
+strip = true
+lto = true

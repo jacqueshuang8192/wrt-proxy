@@ -2,10 +2,10 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-phoneproxy
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
-PKGARCH:=all
+RUST_TARGET?=aarch64-unknown-linux-musl
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -14,7 +14,7 @@ define Package/luci-app-phoneproxy
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Per-device transparent proxy with Mihomo
-  DEPENDS:=+luci-base +firewall4 +rpcd +ucode +ucode-mod-fs +ucode-mod-ubus +jsonfilter
+  DEPENDS:=@aarch64 +luci-base +firewall4 +rpcd
 endef
 
 define Package/luci-app-phoneproxy/description
@@ -23,14 +23,21 @@ define Package/luci-app-phoneproxy/description
 endef
 
 define Build/Prepare
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(CP) ./Cargo.toml ./Cargo.lock ./.cargo ./crates $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
+	cd $(PKG_BUILD_DIR) && cargo build --locked --release --target $(RUST_TARGET) -p phoneproxy
+	cd $(PKG_BUILD_DIR) && cargo build --locked --release --target wasm32-unknown-unknown -p phoneproxy-import
 endef
 
 define Package/luci-app-phoneproxy/install
 	$(INSTALL_DIR) $(1)
 	$(CP) ./root/* $(1)/
+	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/target/$(RUST_TARGET)/release/phoneproxy $(1)/usr/libexec/rpcd/phoneproxy
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/target/wasm32-unknown-unknown/release/phoneproxy_import.wasm $(1)/www/luci-static/resources/phoneproxy/importer.wasm
 endef
 
 define Package/luci-app-phoneproxy/postinst

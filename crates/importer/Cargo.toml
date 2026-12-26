@@ -1,0 +1,15 @@
+[package]
+name = "phoneproxy-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+phoneproxy-common.workspace = true
+serde_json.workspace = true
+serde-saphyr = { version = "=3.2.0", default-features = false, features = ["deserialize"] }
+percent-encoding = "2"

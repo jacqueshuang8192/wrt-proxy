@@ -1,0 +1,5 @@
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--max-memory=134217728", "-C", "link-arg=-zstack-size=4194304"]

@@ -11,9 +11,9 @@ root = Path(__file__).resolve().parents[1]
 dest = root / 'dist'
 basename = 'PhoneProxy-ZWRT-' + UPSTREAM
 zipfile_path = dest / (basename + '.zip')
-allowed = ('root', 'src', 'tools', 'tests', 'packaging', 'docs', '.github/workflows')
+allowed = ('root', 'crates', 'tools', 'tests', 'packaging', 'docs', '.github/workflows')
 paths = [root / p for p in ('.gitignore','README.md','安装手机代理.command','LICENSE','Makefile',
-                             'package.json','package-lock.json','dist/SHA256SUMS')]
+                             'Cargo.toml','Cargo.lock','.cargo/config.toml','dist/SHA256SUMS')]
 for sub in allowed:
     paths.extend(p for p in sorted((root / sub).rglob('*')) if p.is_file() and
                  not any(s.startswith('.') or s=='__pycache__' for s in p.relative_to(root / sub).parts))

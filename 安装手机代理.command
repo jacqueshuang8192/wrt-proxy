@@ -41,15 +41,18 @@ remote 'sh -s' <<'CHECK'
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [ "$(id -u)" = 0 ] || { echo '需要路由器 root 权限。' >&2; exit 1; }
-for cmd in ucode ubus nft jsonfilter ip flock sha256sum fw4; do
+for cmd in ubus nft jsonfilter ip sha256sum fw4; do
 	command -v "$cmd" >/dev/null || { echo "缺少 $cmd，请检查固件依赖。" >&2; exit 1; }
 done
 [ -d /www/luci-static/resources ] || { echo '请先安装 LuCI。' >&2; exit 1; }
-ucode -e 'require("fs"); require("ubus");' >/dev/null
 if command -v apk >/dev/null; then kind=apk
 elif command -v opkg >/dev/null; then kind=ipk
 else echo '未找到 apk 或 opkg。' >&2; exit 1; fi
 arch=$(uname -m)
+case "$arch" in
+	aarch64|arm64) ;;
+	*) echo '当前安装包内的 Rust 后端适用于 ARM64。' >&2; exit 1 ;;
+esac
 variant=arm64
 for f in /usr/lib/phoneproxy/mihomo /usr/bin/mihomo /usr/sbin/mihomo \
 		/etc/openclash/core/clash_meta /etc/mihomo/mihomo; do
@@ -64,14 +67,15 @@ ram=$(df -k /tmp | awk 'END {print $(NF-2)}')
 mem=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 echo "架构 $arch，包格式 $kind，闪存可用 ${flash} KiB，内存可用 ${mem} KiB。" >&2
 if [ "$variant" = arm64 ]; then
-	case "$arch" in aarch64|arm64) ;; *) echo '此系统需要单独安装适配当前 CPU 的 Mihomo。' >&2; exit 1;; esac
 	# About 22 MiB in /usr, 60 MiB in tmpfs, and room for the running core.
-	[ "$flash" -ge 24576 ] || { echo '完整版建议至少留出 24 MiB 闪存。可先安装外置 Mihomo，再使用精简版。' >&2; exit 1; }
+	[ "$flash" -ge 26624 ] || { echo '完整版建议至少留出 26 MiB 闪存。可先安装外置 Mihomo，再使用精简版。' >&2; exit 1; }
 	if [ ! -x /var/run/phoneproxy/mihomo ]; then
 		[ "$ram" -ge 65536 ] && [ "$mem" -ge 98304 ] ||
 			{ echo '内存盘建议可用 64 MiB，系统可用内存建议至少 96 MiB。请释放空间或复用已安装的 Mihomo。' >&2; exit 1; }
 	fi
-	[ "$ram" -ge 24576 ] || { echo '上传完整版需要约 22 MiB 临时空间。' >&2; exit 1; }
+	[ "$ram" -ge 24576 ] || { echo '上传完整版需要约 24 MiB 临时空间。' >&2; exit 1; }
+else
+	[ "$flash" -ge 2048 ] || { echo 'Rust 精简版建议至少留出 2 MiB 闪存。' >&2; exit 1; }
 fi
 printf '%s/%s\n' "$variant" "$kind"
 CHECK

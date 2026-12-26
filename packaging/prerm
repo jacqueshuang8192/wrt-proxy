@@ -1,12 +1,9 @@
 #!/bin/sh
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 if [ -x /etc/init.d/phoneproxy ]; then
-	if /etc/init.d/phoneproxy running >/dev/null 2>&1; then
-		/etc/init.d/phoneproxy stop || exit 1
-	else
-		/usr/share/phoneproxy/engine stopped || exit 1
-		/usr/share/phoneproxy/engine unprotect || exit 1
-	fi
+	# The installed init script owns its worker and cleanup. It also handles
+	# upgrading a 1.1.x installation that used the earlier shell worker.
+	/etc/init.d/phoneproxy stop >/dev/null 2>&1 || exit 1
 	/etc/init.d/phoneproxy disable
 fi
 exit 0

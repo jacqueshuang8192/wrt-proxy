@@ -1,6 +1,10 @@
-# 手机代理 · luci-app-phoneproxy 1.1.0
+# 手机代理 · luci-app-phoneproxy 1.2.0
 
 在路由器上选择一台或多台手机，让选中的设备通过同一个 Mihomo 节点上网。其他设备维持原有网络设置。手机不需要安装客户端，也无需手动设置系统代理。
+
+**1.2.0 采用 Rust。** 路由器上的 Rust 原生程序负责设备发现、策略校验、规则生成、配置保存和 Mihomo 进程管理。浏览器里的 Rust WebAssembly 模块处理 YAML、JSON、代理地址和 MAC 地址。LuCI 保留浏览器端 JavaScript 和 CSS，网络转发继续使用 Mihomo。项目构建及路由器运行均不需要 Node.js 或 npm。
+
+[查看 GitHub 构建与下载](https://github.com/jacqueshuang8192/wrt-proxy/actions/workflows/openwrt.yml) · [Rust 后端](crates/phoneproxy/src/main.rs) · [Rust 导入器](crates/importer/src/lib.rs)
 
 ![代理输入框、设备选择与保存栏](docs/luci-socks.png)
 
@@ -10,14 +14,15 @@
 
 已经下载 APK 或 IPK 的用户可以直接按下方的「手动安装」操作。使用 GitHub 构建时，请打开 **Actions → Build OpenWrt packages**，选择一次成功运行，从摘要中下载与路由器对应的包。每台路由器只安装一个包。
 
-| 管理器 | ARM64 完整版 | 路由器已有 Mihomo |
+| 管理器 | ARM64 完整版 | ARM64 已有 Mihomo |
 |---|---|---|
-| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.1.0-r1.apk` | `luci-app-phoneproxy-lite-1.1.0-r1.apk` |
-| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.1.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.1.0-r1_all.ipk` |
+| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.2.0-r1.apk` | `luci-app-phoneproxy-lite-1.2.0-r1.apk` |
+| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.2.0-r1_all.ipk` |
 
 - ZWRT 可能定制了软件包管理器。先在路由器 SSH 终端执行 `command -v apk || command -v opkg` 和 `uname -m`。显示 apk 和 aarch64 时，可选第一行的 ARM64 完整版。
 - [GitHub Actions 配置](.github/workflows/openwrt.yml)和[构建操作说明](docs/GitHub-Actions.md)均随源码提供。若只有源码，先运行工作流生成安装包。Mac 安装脚本需要离线 ZIP 内的 `dist` 目录。
-- 当前版本增加了生效状态与未保存设置的区分、设备筛选、节点搜索、输入框校验、密码显示控制和移动端底部保存栏。由旧版升级后请强制刷新浏览器。
+- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.0 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
+- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.2.0"`。
 
 ## 在 Mac 上安装
 
@@ -57,7 +62,7 @@ sh ./安装手机代理.command 192.168.1.1 22
 | SOCKS5 | 填写域名或 IP、端口、可选的账号密码，或从 `socks5://` 链接填入。需要节点也支持 UDP 才能转发 UDP。 |
 | HTTP | 使用支持 CONNECT 的 HTTP 代理，可从 `http://` 和 `https://` 代理地址填入。HTTPS 代理使用 TLS 连接代理服务器。普通 HTTP 代理不转发 UDP。 |
 
-**Mihomo 导入范围。** 浏览器本地解析，路由器只保存选中的单个出站节点。原配置的全局路由、代理组、控制端口、TUN、规则和远程订阅引用不会载入。若只有订阅链接，请先在现有客户端导出包含实际节点的配置。切换导入的节点时重新粘贴配置。文件上限 2 MiB，单个节点约 24 KiB。请仅导入可信来源的配置。
+**Mihomo 导入范围** 浏览器通过 WebAssembly 本地解析，路由器只保存选中的单个出站节点。原配置的全局路由、代理组、控制端口、TUN、规则和远程订阅引用不会载入。若只有订阅链接，请先在现有客户端导出包含实际节点的配置。切换导入的节点时重新粘贴配置。文件上限 2 MiB，单个节点约 24 KiB。请仅导入可信来源的配置。
 
 ### 网络选项
 
@@ -77,11 +82,11 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 | 文件位置 | 适用环境 | 大小 |
 |---|---|---|
-| `dist/arm64/*.apk` | 使用 apk 的 ARM64 固件，内置 Mihomo | 约 22 MiB |
-| `dist/arm64/*.ipk` | 使用 opkg 的 ARM64 固件，内置 Mihomo | 约 22 MiB |
-| `dist/lite/*.apk` 或 `*.ipk` | 已有兼容 Mihomo 可执行文件 | 约 63 KiB |
+| `dist/arm64/*.apk` | 使用 apk 的 ARM64 固件，内置 Mihomo | 约 22.4 MiB |
+| `dist/arm64/*.ipk` | 使用 opkg 的 ARM64 固件，内置 Mihomo | 约 22.4 MiB |
+| `dist/lite/*.apk` 或 `*.ipk` | 已有兼容 Mihomo 可执行文件 | 约 610 KiB |
 
-完整版内置 [Mihomo v1.19.36 Linux ARM64](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)。内核压缩保存，启用时解压到内存盘，大小约 60.2 MiB。Mac 脚本首次安装完整版会检查至少 24 MiB 闪存、64 MiB 临时盘空间和 96 MiB 可用内存。内存盘占用系统 RAM。资源较紧张时优先复用已有内核。
+完整版内置 [Mihomo v1.19.36 Linux ARM64](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)。内核压缩保存，启用时解压到内存盘，大小约 60.2 MiB。Mac 脚本首次安装完整版会检查至少 26 MiB 闪存、64 MiB 临时盘空间和 96 MiB 可用内存。内存盘占用系统 RAM。资源较紧张时优先复用已有内核。
 
 精简版按顺序查找 `/usr/lib/phoneproxy/mihomo`、`/usr/bin/mihomo`、`/usr/sbin/mihomo`、`/etc/openclash/core/clash_meta` 和 `/etc/mihomo/mihomo`。仅复用可执行文件，服务另开独立进程。若已有 OpenClash、PassWall 等全局接管流量，请避免让其他插件同时接管这些设备。插件不会停掉其他服务。
 
@@ -91,15 +96,17 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 ```sh
 # APK
-apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.1.0-r1.apk
+apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.2.0-r1.apk
 
 # IPK
-opkg install /tmp/luci-app-phoneproxy-arm64_1.1.0-r1_all.ipk
+opkg install /tmp/luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk
 ```
 
-手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。依赖为 LuCI、firewall4、rpcd、ucode、ucode-mod-fs、ucode-mod-ubus、jsonfilter 以及常规 BusyBox 命令。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**
+手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。插件依赖 LuCI、firewall4、rpcd，以及 ubus、nft、ip、df 等系统命令。固件原有的 LuCI 和 firewall4 可能仍自行依赖 ucode，请保留这些系统组件。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**
 
 ## 排查与恢复
+
+若更新后提示“无法载入本地解析模块”，请先强制刷新 LuCI。检查浏览器是否启用 WebAssembly，以及路由器上 `/www/luci-static/resources/phoneproxy/importer.wasm` 是否存在。设备选择与手动填写服务器仍可用于诊断。
 
 | 现象 | 检查方法 |
 |---|---|
@@ -139,4 +146,4 @@ opkg remove luci-app-phoneproxy
 
 ## 开发与验证
 
-见[实现和验证记录](docs/验证记录.md)与[隔离测试环境说明](tests/lab/README.md)。插件源码遵循 GPL-3.0，浏览器 YAML 解析器的 ISC 许可随代码保留。Mihomo 发行信息和源码链接见 [NOTICE](packaging/NOTICE)。
+见[实现和验证记录](docs/验证记录.md)与[隔离测试环境说明](tests/lab/README.md)。插件源码遵循 GPL-3.0，Rust 依赖的版本和校验和记录在 [Cargo.lock](Cargo.lock)。Mihomo 发行信息和源码链接见 [NOTICE](packaging/NOTICE)。

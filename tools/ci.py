@@ -109,16 +109,21 @@ class Guest:
         self.run(f'set -e; cat >{remote}; echo "{sha(package)}  {remote}" | sha256sum -c -; '
                  f'{install} {remote}; rm -f {remote}; sleep 1; '
                  'test -x /usr/libexec/rpcd/phoneproxy; test -x /etc/init.d/phoneproxy; '
-                 'test -x /usr/share/phoneproxy/engine; ubus call phoneproxy devices >/dev/null',
+                 'test -s /www/luci-static/resources/phoneproxy/importer.wasm; '
+                 'test ! -e /usr/share/phoneproxy/engine; ubus call phoneproxy devices >/dev/null',
                  package.read_bytes())
         # Compare installed assets with the checkout. This catches stale JS,
         # missing subdirectories, bad permissions and packaging the wrong tree.
         paths = [p for p in sorted((ROOT/'root').rglob('*')) if p.is_file() and not p.name.startswith('.')]
         checks = ''.join(f'{sha(p)}  /{p.relative_to(ROOT/"root")}\n' for p in paths)
+        for relative, binary in build.BINARIES.items():
+            checks += f'{sha(binary)}  /{relative}\n'
         if full:
             checks += f'{build.CORE_HASH}  /usr/lib/phoneproxy/mihomo.gz\n'
         self.run('sha256sum -c -', checks.encode())
         initial = self.info()
+        if initial['status'].get('backend') != 'rust' or initial['status'].get('version') != build.UPSTREAM:
+            raise RuntimeError('Rust rpcd binary is absent or has the wrong version')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
         if full:
@@ -210,6 +215,7 @@ def main():
         raise SystemExit('Install qemu-system-arm, or specify --qemu /path/to/qemu-system-aarch64')
     if os.environ.get('GITHUB_REF_TYPE') == 'tag' and os.environ.get('GITHUB_REF_NAME') != 'v' + build.UPSTREAM:
         raise SystemExit('Release tag must match PKG_VERSION in Makefile')
+    build.compile_rust()
     inputs(args.cache)
     with boot('25',args) as wrt:
         wrt.prepare(args.cache/'alpine.tar.gz')

@@ -1,0 +1,148 @@
+//! Both rpcd's exec plugin and the procd supervisor use this executable.
+mod config;
+mod devices;
+mod engine;
+mod ports;
+mod rules;
+mod system;
+
+use config::Config;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{env, path::Path, process::ExitCode};
+
+#[derive(Deserialize)]
+struct SaveRequest {
+    config: String,
+}
+
+fn parse_save(raw: &str, old: &Config) -> config::Result<Config> {
+    const ERR: &str = "配置不是有效的 JSON 或超过 32 KiB。";
+    let req: SaveRequest = serde_json::from_str(raw).map_err(|_| ERR)?;
+    if req.config.len() > 32768 {
+        return Err(ERR);
+    }
+    serde_json::from_str::<Config>(&req.config)
+        .map_err(|_| ERR)?
+        .next(old)
+}
+
+fn save(old: &Config, next: &Config) -> Result<Value, String> {
+    if next.enabled {
+        if let Err(msg) = engine::preflight(next) {
+            if !old.enabled {
+                system::remove("mihomo");
+            }
+            return Err(msg.into());
+        }
+    }
+    system::store(next)?;
+    if let Err(error) = engine::activate(next) {
+        system::store(old)?;
+        let tail = if engine::activate(old).is_ok() {
+            "已恢复原设置。"
+        } else {
+            "恢复原设置失败，请检查服务状态。"
+        };
+        return Err(format!("{error} {tail}"));
+    }
+    Ok(json!({"ok":true,"config":next.public(),"status":engine::status()}))
+}
+
+fn rpc(method: &str) -> Result<Value, String> {
+    match method {
+        "devices" => Ok(devices::list()),
+        "status" => Ok(engine::status()),
+        "get" => Ok(json!({"config":system::load()?.public(),"status":engine::status()})),
+        "save" | "disable" => {
+            let _lock = system::lock("config.lock", false)?;
+            let old = system::load()?;
+            let next = if method == "save" {
+                parse_save(&system::read_request()?, &old)?
+            } else {
+                let mut c = old.clone();
+                c.enabled = false;
+                c.revision = c.revision.checked_add(1).ok_or("配置版本号无效。")?;
+                c
+            };
+            save(&old, &next)
+        }
+        _ => Err("未知操作。".into()),
+    }
+}
+
+fn schema() -> Value {
+    json!({"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    let action = args.next().unwrap_or_default();
+    if action == "list" {
+        println!("{}", schema());
+        return ExitCode::SUCCESS;
+    }
+    if action == "--version" {
+        println!("phoneproxy {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if let Err(msg) = system::private_dir(Path::new(system::RUN)) {
+        eprintln!("{msg}");
+        return ExitCode::FAILURE;
+    }
+    let result = match action.as_str() {
+        "call" => {
+            let reply = rpc(&args.next().unwrap_or_default())
+                .unwrap_or_else(|e| json!({"ok":false,"error":e}));
+            println!("{reply}");
+            return ExitCode::SUCCESS;
+        }
+        "enabled" => {
+            return if system::load().is_ok_and(|c| c.enabled) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "protect" => engine::protect(),
+        "unprotect" => engine::unprotect(),
+        "run" => engine::worker(),
+        "stopped" => engine::stopped(),
+        _ => return ExitCode::from(2),
+    };
+    if let Err(e) = result {
+        engine::failure(e);
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn acl_and_rpc_expose_no_command_runner() {
+        let acl: Value = serde_json::from_str(include_str!(
+            "../../../root/usr/share/rpcd/acl.d/luci-app-phoneproxy.json"
+        ))
+        .unwrap();
+        let acl = &acl["luci-app-phoneproxy"];
+        assert_eq!(
+            acl["read"],
+            json!({"ubus":{"phoneproxy":["get","devices","status"]}})
+        );
+        assert_eq!(
+            acl["write"],
+            json!({"ubus":{"phoneproxy":["save","disable"]}})
+        );
+        assert_eq!(schema().as_object().unwrap().len(), 5);
+    }
+    #[test]
+    fn request_size_and_payload_errors_do_not_echo_credentials() {
+        let raw = json!({"config":"sensitive".repeat(5000)}).to_string();
+        assert!(parse_save(&raw, &Config::default()).is_err());
+        let raw = json!({"config":"sensitive"}).to_string();
+        assert!(parse_save(&raw, &Config::default()).is_err());
+    }
+}

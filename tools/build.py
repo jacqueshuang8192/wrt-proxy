@@ -19,7 +19,25 @@ UPSTREAM = re.search(r'^PKG_VERSION:=(.+)$', MAKEFILE, re.M)[1].strip()
 REVISION = re.search(r'^PKG_RELEASE:=(\d+)$', MAKEFILE, re.M)[1]
 VERSION = f'{UPSTREAM}-r{REVISION}'
 CORE_VERSION = '1.19.36'
-DEPENDS = 'luci-base firewall4 rpcd ucode ucode-mod-fs ucode-mod-ubus jsonfilter'
+DEPENDS = 'luci-base firewall4 rpcd'
+NATIVE = 'aarch64-unknown-linux-musl'
+WASM = 'wasm32-unknown-unknown'
+BINARIES = {
+    'usr/libexec/rpcd/phoneproxy': BASE / 'target' / NATIVE / 'release/phoneproxy',
+    'www/luci-static/resources/phoneproxy/importer.wasm': BASE / 'target' / WASM / 'release/phoneproxy_import.wasm',
+}
+
+
+def compile_rust():
+    for package, target in [('phoneproxy', NATIVE), ('phoneproxy-import', WASM)]:
+        subprocess.run(['cargo', 'build', '--release', '--locked', '--target-dir', BASE / 'target',
+                        '--target', target, '-p', package], cwd=BASE, check=True)
+    native, wasm = [p.read_bytes()[:20] for p in BINARIES.values()]
+    if not native.startswith(b'\x7fELF\x02\x01') or native[18:20] != b'\xb7\x00' or not wasm.startswith(b'\0asm'):
+        raise RuntimeError('Expected a Linux AArch64 ELF and the WebAssembly importer')
+
+
+
 CORE_HASH = '8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925'
 EPOCH = int(os.environ.get('SOURCE_DATE_EPOCH', '1798243200'))
 
@@ -55,8 +73,7 @@ Installed-Size: {sum(p.stat().st_size for p in paths if p.is_file())}
 Description: {description}
 '''
     scripts = [(s, (BASE/'packaging'/s).read_bytes(), 0o755) for s in ('prerm','postinst','postrm')]
-    if full:
-        scripts.append(('preinst', (BASE/'packaging/preinst-arm64').read_bytes(), 0o755))
+    scripts.append(('preinst', (BASE/'packaging/preinst-arm64').read_bytes(), 0o755))
     meta = archive([('control',control.encode(),0o644), *scripts])
     package = archive([('debian-binary',b'2.0\n',0o644), ('data.tar.gz',data,0o644),
                        ('control.tar.gz',meta,0o644)])
@@ -72,7 +89,7 @@ def apk(stage, dest, description, full, command):
         os.utime(p,(EPOCH,EPOCH))
     scripts = stage.parent/'scripts'
     shutil.copytree(BASE/'packaging',scripts)
-    pre = (scripts/'preinst-arm64').read_text() if full else '#!/bin/sh\n'
+    pre = (scripts/'preinst-arm64').read_text()
     (scripts/'pre-upgrade').write_text(pre.removesuffix('exit 0\n')
                                       + (scripts/'prerm').read_text())
     opts = [
@@ -86,8 +103,7 @@ def apk(stage, dest, description, full, command):
         '--script', 'pre-upgrade:scripts/pre-upgrade',
         '--files', 'files', '--output', 'package.apk'
     ]
-    if full:
-        opts.extend(['--script','pre-install:scripts/preinst-arm64'])
+    opts.extend(['--script','pre-install:scripts/preinst-arm64'])
     if callable(command):
         command(stage.parent, opts[1:])
     else:
@@ -104,15 +120,21 @@ def build(opts, full):
     variant = 'arm64' if full else 'lite'
     dest = opts.output / variant
     dest.mkdir(exist_ok=True, parents=True)
-    desc = 'LuCI per-device proxy, ' + (f'ARM64 with Mihomo v{CORE_VERSION}' if full else 'requires a local Mihomo binary')
+    desc = 'LuCI per-device proxy (Rust, ARM64), ' + (f'ARM64 with Mihomo v{CORE_VERSION}' if full else 'requires a local Mihomo binary')
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / 'files'
         shutil.copytree(BASE/'root',stage,symlinks=True,ignore=shutil.ignore_patterns('.DS_Store','._*'))
+        for relative, source in BINARIES.items():
+            dest_file = stage / relative
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest_file)
+        (stage/'usr/share/phoneproxy').mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(BASE/'LICENSE',stage/'usr/share/phoneproxy/LICENSE')
         for f in stage.rglob('*'):
             if f.is_symlink():
                 raise ValueError(f'Unexpected package symlink: {f}')
             executable = str(f.relative_to(stage)) in {
-                'etc/init.d/phoneproxy', 'usr/share/phoneproxy/engine', 'usr/libexec/rpcd/phoneproxy'
+                'etc/init.d/phoneproxy', 'usr/libexec/rpcd/phoneproxy'
             }
             f.chmod(0o755 if executable or f.is_dir() else 0o644)
         if full:
@@ -120,8 +142,7 @@ def build(opts, full):
                 raise SystemExit('Mihomo archive SHA-256 mismatch')
             (stage/'usr/lib/phoneproxy').mkdir(parents=True)
             shutil.copyfile(opts.core,stage/'usr/lib/phoneproxy/mihomo.gz')
-            for p in [BASE/'packaging/NOTICE', BASE/'LICENSE']:
-                shutil.copyfile(p,stage/'usr/share/phoneproxy'/p.name)
+            shutil.copyfile(BASE/'packaging/NOTICE',stage/'usr/share/phoneproxy/NOTICE')
         if opts.format in ('ipk','both'):
             ipk(stage,dest,desc,full)
         if opts.format in ('apk','both'):
@@ -150,6 +171,7 @@ if __name__ == '__main__':
     parser.add_argument('--output',type=Path,default=BASE/'dist')
     parser.add_argument('--apk',default='apk',help='Path to apk-tools v3 with the mkpkg applet')
     opts = parser.parse_args()
+    compile_rust()
     build(opts,False)
     if opts.core:
         build(opts,True)

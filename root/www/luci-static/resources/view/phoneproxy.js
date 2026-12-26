@@ -186,10 +186,14 @@ return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 
 	load() {
-		return Promise.all([getSettings(), L.resolveDefault(getDevices(), { devices: [], failed: true })]);
+		return Promise.all([
+			getSettings(),
+			L.resolveDefault(getDevices(), { devices: [], failed: true }),
+			L.resolveDefault(importer.prepare().then(() => true), false)
+		]);
 	},
 
-	render([first, inventory]) {
+	render([first, inventory, importReady]) {
 		if (!first.config)
 			return el('p', 'alert-message error', first.error || '无法读取手机代理配置。请检查 rpcd。');
 
@@ -626,6 +630,7 @@ return view.extend({
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
 			lockState.hidden = !s.protected;
 			coreState.textContent = s.core ? 'Mihomo 已就绪' : '未安装 Mihomo';
+			coreState.title = s.backend === 'rust' ? 'Rust 后端 ' + s.version : '';
 			const label = saved.mode === 'mihomo' ? saved.node?.name : saved.node?.server;
 			endpoint.textContent = active ? (label || modeLabel[saved.mode]) :
 				s.protected ? '已阻止公网直连' : s.state === 'starting' ? '正在加载节点' : '原有网络';
@@ -765,10 +770,11 @@ return view.extend({
 			[user,'user'],[password,'lock'],[url,'link'],[filterNodes,'search'],[pick,'node'],
 			[iface,'lan'],[udp,null],[dns,null]
 		]) styleControl(control, glyph);
-		root.append(E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css') + '?v=1.1.0'}),
+		root.append(E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css') + '?v=1.2.0'}),
 			header, banner, coreNote, settings, footer);
 		resetFields();
 		showStatus(status);
+		if (!importReady) notice('本地 Rust 解析器加载失败，请刷新页面。仍可勾选现有设备并手动填写代理。', true);
 		if (readonly) advanced.querySelectorAll('select, input').forEach(s => s.disabled = true);
 		poll.add(async () => {
 			if (busy || !root.isConnected) return;
