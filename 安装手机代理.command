@@ -18,7 +18,9 @@ fi
 host=${host#root@}
 case "$host" in ''|-*|*[!a-zA-Z0-9.:_-]*) fail '管理地址格式不正确。';; esac
 case "$port" in ''|*[!0-9]*) fail '端口应为数字。';; esac
-[ "$port" -gt 0 ] && [ "$port" -le 65535 ] || fail '端口范围为 1 到 65535。'
+if ! [ "$port" -gt 0 ] || ! [ "$port" -le 65535 ]; then
+	fail '端口范围为 1 到 65535。'
+fi
 tmp=$(mktemp -d /tmp/pp-install.XXXXXXXX)
 sock="$tmp/ssh"
 remote() {
