@@ -9,6 +9,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 phoneproxy-common.workspace = true
 serde_json.workspace = true
 serde-saphyr = { version = "=3.2.0", default-features = false, features = ["deserialize"] }

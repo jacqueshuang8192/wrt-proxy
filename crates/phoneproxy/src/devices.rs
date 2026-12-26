@@ -15,6 +15,7 @@ struct Device {
     ip: String,
     name: String,
     wifi: bool,
+    reachable: bool,
     ssid: String,
     device: String,
 }
@@ -63,6 +64,7 @@ impl Inventory {
     fn station(&mut self, mac: &str, ssid: &str) {
         if let Some(row) = self.row(mac) {
             row.wifi = true;
+            row.reachable = true;
             if !ssid.is_empty() {
                 row.ssid = ssid.chars().take(96).collect();
             }
@@ -81,6 +83,9 @@ impl Inventory {
                 self.lease(mac, ip, "");
                 if let Some(row) = self.row(mac) {
                     row.device = (*dev).to_string();
+                    row.reachable |= parts
+                        .iter()
+                        .any(|s| matches!(*s, "REACHABLE" | "PERMANENT"));
                 }
             }
         }

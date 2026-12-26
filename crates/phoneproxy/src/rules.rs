@@ -15,7 +15,7 @@ const LOCAL: &str = r#"
         ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return"#;
 
 pub fn ports(c: &Config) -> Vec<u16> {
-    let mut p = vec![17941];
+    let mut p = vec![SOCKS];
     if c.udp == Udp::Proxy {
         p.push(17942);
     }
@@ -36,6 +36,17 @@ fn selector(c: &Config) -> String {
 
 /// The guard exists before the wildcard listeners. Install redirect rules
 /// only after every required socket inode belongs to our child process.
+pub const SOCKS: u16 = 17940;
+// A port per MAC keeps attribution exact for IPv4, IPv6 privacy addresses
+// and DHCP changes, even when the station table is incomplete.
+pub fn ingress(index: usize) -> u16 {
+    if index == 0 {
+        17941
+    } else {
+        18040 + index as u16
+    }
+}
+
 pub fn traffic(c: &Config, only_guard: bool) -> String {
     let mut s = begin(c, TABLE);
     let who = selector(c);
@@ -51,53 +62,51 @@ pub fn traffic(c: &Config, only_guard: bool) -> String {
             "        fib daddr type local meta l4proto {{ tcp, udp }} th dport {port} drop\n"
         ));
     }
-    s.push_str("    }\n");
+    let ports = c
+        .macs
+        .iter()
+        .enumerate()
+        .map(|(i, _)| ingress(i).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    s.push_str(&format!(
+        "        fib daddr type local tcp dport {{ {ports} }} drop\n    }}\n"
+    ));
     if only_guard {
         s.push_str("}\n");
         return s;
     }
-    let dns = if c.dns == Dns::Proxy {
-        r#"counter redirect to :17953 comment "pp_dns""#
+    s.push_str("    chain selected_nat {\n");
+    if c.dns == Dns::Proxy {
+        for (i, m) in c.macs.iter().enumerate() {
+            s.push_str(&format!("        ether saddr {m} meta l4proto {{ tcp, udp }} th dport 53 counter redirect to :17953 comment \"pp_dns_{i}\"\n"));
+        }
     } else {
-        "return"
-    };
-    s.push_str(&format!(
-        r#"    chain selected_nat {{
-        meta l4proto {{ tcp, udp }} th dport 53 {dns}
-{LOCAL}
-        meta l4proto tcp counter redirect to :17941 comment "pp_tcp"
-    }}
-    chain preroute {{
-        type nat hook prerouting priority -105; policy accept;
-        {who} jump selected_nat
-    }}
-"#
-    ));
+        s.push_str("        meta l4proto { tcp, udp } th dport 53 return\n");
+    }
+    s.push_str(LOCAL);
+    for (i, m) in c.macs.iter().enumerate() {
+        let p = ingress(i);
+        s.push_str(&format!("\n        ether saddr {m} meta l4proto tcp counter redirect to :{p} comment \"pp_tcp_{i}\""));
+    }
+    s.push_str(&format!("\n    }}\n    chain preroute {{\n        type nat hook prerouting priority -105; policy accept;\n        {who} jump selected_nat\n    }}\n"));
     if c.udp == Udp::Proxy {
-        s.push_str(&format!(r#"    chain proxy_udp {{
-        udp dport 53 return
-{LOCAL}
-        meta l4proto udp counter tproxy to :17942 meta mark set meta mark | 0x40000000 accept comment "pp_udp"
-    }}
-    chain pp_mark {{
-        type filter hook prerouting priority -145; policy accept;
-        {who} meta l4proto udp jump proxy_udp
-    }}
-"#));
+        s.push_str(&format!(
+            "    chain proxy_udp {{\n        udp dport 53 return\n{LOCAL}\n"
+        ));
+        for (i, m) in c.macs.iter().enumerate() {
+            s.push_str(&format!("        ether saddr {m} meta l4proto udp counter tproxy to :17942 meta mark set meta mark | 0x40000000 accept comment \"pp_udp_{i}\"\n"));
+        }
+        s.push_str(&format!("    }}\n    chain pp_mark {{\n        type filter hook prerouting priority -145; policy accept;\n        {who} meta l4proto udp jump proxy_udp\n    }}\n"));
     }
     if c.udp != Udp::Direct {
         s.push_str(&format!(
-            r#"    chain block_udp {{
-        udp dport 53 return
-{LOCAL}
-        counter reject with icmpx type port-unreachable comment "pp_block"
-    }}
-    chain forward {{
-        type filter hook forward priority -10; policy accept;
-        {who} meta l4proto udp jump block_udp
-    }}
-"#
+            "    chain block_udp {{\n        udp dport 53 return\n{LOCAL}\n"
         ));
+        for (i, m) in c.macs.iter().enumerate() {
+            s.push_str(&format!("        ether saddr {m} counter reject with icmpx type port-unreachable comment \"pp_block_{i}\"\n"));
+        }
+        s.push_str(&format!("    }}\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        {who} meta l4proto udp jump block_udp\n    }}\n"));
     }
     s.push_str("}\n");
     s
@@ -137,7 +146,19 @@ pub fn protection(c: &Config) -> String {
     s
 }
 
-pub fn counts(list: &str) -> Value {
+/// Recovery must be create-only, even if another service creates a table
+/// between listing tables and applying this transaction.
+pub fn recovery(c: &Config, lock: bool) -> String {
+    let (name, plan) = if lock {
+        (LOCK, protection(c))
+    } else {
+        (TABLE, traffic(c, false))
+    };
+    let definition = plan.splitn(3, '\n').nth(2).expect("table definition");
+    format!("create table inet {name}\n{definition}")
+}
+
+pub fn counts(list: &str, index: Option<usize>) -> Value {
     let mut result = json!({"tcp":0,"udp":0,"dns":0,"block":0});
     for line in list.lines() {
         let Some((_, rest)) = line.split_once("counter packets ") else {
@@ -154,8 +175,14 @@ pub fn counts(list: &str) -> Value {
             continue;
         };
         let key = label.split('"').next().unwrap_or_default();
-        if result.get(key).is_some() {
-            result[key] = json!(num);
+        let (key, id) = key
+            .split_once('_')
+            .map_or((key, None), |(k, i)| (k, i.parse::<usize>().ok()));
+        if index.is_some() && id != index {
+            continue;
+        }
+        if let Some(prev) = result.get(key).and_then(Value::as_u64) {
+            result[key] = json!(prev.saturating_add(num));
         }
     }
     result
@@ -190,12 +217,17 @@ mod tests {
                 let lock = protection(&cfg);
                 assert!(lock.contains("phoneproxy_lock") && lock.contains(sel));
                 assert_eq!(lock.contains("chain input"), dns == Dns::Proxy);
+                for guard in [true, false] {
+                    let plan = recovery(&cfg, guard);
+                    assert!(plan.starts_with("create table inet ") && plan.contains(sel));
+                    assert!(!plan.contains("delete ") && !plan.contains("flush "));
+                }
             }
         }
     }
     #[test]
     fn reads_only_own_counters() {
-        let c=counts("counter packets 182 bytes 45233 redirect to :17941 comment \"pp_tcp\"\ncounter packets 4 bytes 120 reject comment \"pp_block\"\ncounter packets 5 bytes 6 comment \"pp_other\"");
+        let c=counts("counter packets 182 bytes 45233 redirect to :17941 comment \"pp_tcp\"\ncounter packets 4 bytes 120 reject comment \"pp_block\"\ncounter packets 5 bytes 6 comment \"pp_other\"",None);
         assert_eq!(c, json!({"tcp":182,"udp":0,"dns":0,"block":4}));
     }
 }

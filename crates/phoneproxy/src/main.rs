@@ -1,9 +1,12 @@
 //! Both rpcd's exec plugin and the procd supervisor use this executable.
+mod activity;
 mod config;
 mod devices;
 mod engine;
 mod ports;
+mod relay;
 mod rules;
+mod subscription;
 mod system;
 
 use config::Config;
@@ -51,8 +54,15 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
 
 fn rpc(method: &str) -> Result<Value, String> {
     match method {
+        "activity" => Ok(activity::read(false)),
+        "clear" => Ok(activity::read(true)),
+        "probe" => Ok(activity::probe(&system::load()?, &system::read_request()?)?),
+        "subscribe" => Ok(subscription::pull(&system::read_request()?)?),
         "devices" => Ok(devices::list()),
-        "status" => Ok(engine::status()),
+        "status" => {
+            subscription::expire();
+            Ok(engine::status())
+        }
         "get" => Ok(json!({"config":system::load()?.public(),"status":engine::status()})),
         "save" | "disable" => {
             let _lock = system::lock("config.lock", false)?;
@@ -72,7 +82,7 @@ fn rpc(method: &str) -> Result<Value, String> {
 }
 
 fn schema() -> Value {
-    json!({"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
 }
 
 fn main() -> ExitCode {
@@ -130,13 +140,13 @@ mod tests {
         let acl = &acl["luci-app-phoneproxy"];
         assert_eq!(
             acl["read"],
-            json!({"ubus":{"phoneproxy":["get","devices","status"]}})
+            json!({"ubus":{"phoneproxy":["get","devices","status","activity"]}})
         );
         assert_eq!(
             acl["write"],
-            json!({"ubus":{"phoneproxy":["save","disable"]}})
+            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear"]}})
         );
-        assert_eq!(schema().as_object().unwrap().len(), 5);
+        assert_eq!(schema().as_object().unwrap().len(), 9);
     }
     #[test]
     fn request_size_and_payload_errors_do_not_echo_credentials() {

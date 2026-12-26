@@ -126,6 +126,10 @@ class Guest:
             raise RuntimeError('Rust rpcd binary is absent or has the wrong version')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
+        blocked = json.dumps({'url': 'https://127.0.0.1/invalid'})
+        denied = json.loads(self.run('ubus call phoneproxy subscribe ' + shlex.quote(blocked)))
+        if denied.get('ok') is not False or '127.0.0.1' in str(denied):
+            raise RuntimeError('Private subscription destination was accepted or reflected')
         if full:
             # The test interface and address are synthetic. No client traffic
             # is sent to the upstream. All guest networking is restricted.
@@ -136,7 +140,16 @@ class Guest:
             if not reply.get('ok') or reply['status']['state'] != 'running' or not reply['status']['protected']:
                 print(self.run('logread -e phoneproxy | tail -20').decode())
                 raise RuntimeError(f'Mihomo or the firewall failed to start: {reply.get("error")}')
+            for method in ['activity','clear']:
+                journal = json.loads(self.run('ubus call phoneproxy ' + method))
+                if not journal.get('ok') or journal.get('entries') != []:
+                    raise RuntimeError('Unexpected response from ' + method)
+            # Exercise in-place recovery in this throwaway, isolated guest.
             self.run('set -e; nft list table inet phoneproxy | grep -q "02:00:00:00:01:07"; '
+                     'pid=$(cat /var/run/phoneproxy/pid); nft delete table inet phoneproxy; '
+                     'i=0; until nft list table inet phoneproxy 2>/dev/null | grep -q "pp_tcp_0"; do '
+                     'i=$((i+1)); test "$i" -le 20; sleep 1; done; '
+                     'test "$pid" = "$(cat /var/run/phoneproxy/pid)"; '
                      'ubus -t 35 call phoneproxy disable >/dev/null; test ! -e /var/run/phoneproxy/mihomo')
         elif initial['status']['core']:
             raise RuntimeError('Lite build unexpectedly contains a core')

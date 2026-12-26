@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    Subscription,
     Mihomo,
     Socks5,
     Http,
@@ -43,6 +44,10 @@ pub struct Config {
     pub node: Option<Value>,
     #[serde(default, rename = "keepPassword", skip_serializing)]
     pub keep_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<crate::subscription::Source>,
+    #[serde(default, skip_serializing)]
+    pub selection: Option<crate::subscription::Selection>,
 }
 
 impl Default for Config {
@@ -58,6 +63,8 @@ impl Default for Config {
             revision: 0,
             node: None,
             keep_password: false,
+            subscription: None,
+            selection: None,
         }
     }
 }
@@ -84,7 +91,7 @@ fn credential<'a>(v: &'a Value, key: &str, limit: usize) -> Result<&'a str> {
     }
 }
 
-fn clean_node(mode: Mode, udp: Udp, mut v: Value) -> Result<Value> {
+pub(crate) fn clean_node(mode: Mode, udp: Udp, mut v: Value) -> Result<Value> {
     if !v.is_object() || serde_json::to_vec(&v).map_or(true, |b| b.len() > NODE_LIMIT) {
         return Err("请填写代理或选择小于 24 KiB 的节点。");
     }
@@ -94,7 +101,7 @@ fn clean_node(mode: Mode, udp: Udp, mut v: Value) -> Result<Value> {
     if !matches!(v["port"].as_u64(), Some(1..=65535)) {
         return Err("代理端口范围是 1 到 65535。");
     }
-    if mode == Mode::Mihomo {
+    if matches!(mode, Mode::Mihomo | Mode::Subscription) {
         if string(&v["name"], 240).is_none_or(|s| s.trim().is_empty()) {
             return Err("节点缺少有效名称。");
         }
@@ -205,6 +212,7 @@ impl Config {
             return Err("设置已更新，请刷新页面后再保存。");
         }
         self.revision = self.revision.checked_add(1).ok_or("配置版本号无效。")?;
+        crate::subscription::resolve(&mut self, old)?;
         if self.node.is_none() && self.mode == old.mode {
             self.node.clone_from(&old.node);
         }
@@ -213,7 +221,7 @@ impl Config {
             let (Some(n), Some(prev)) = (self.node.as_mut(), old.node.as_ref()) else {
                 return Err(fail);
             };
-            if self.mode == Mode::Mihomo
+            if matches!(self.mode, Mode::Mihomo | Mode::Subscription)
                 || self.mode != old.mode
                 || !n.is_object()
                 || ["server", "port", "username"]
@@ -231,9 +239,12 @@ impl Config {
 
     pub fn public(&self) -> Value {
         let mut result = json!(self);
+        if let Some(sub) = &self.subscription {
+            result["subscription"] = sub.public();
+        }
         if let Some(n) = &self.node {
             let mut visible = json!({"name":n["name"],"type":n["type"]});
-            if self.mode == Mode::Mihomo {
+            if matches!(self.mode, Mode::Mihomo | Mode::Subscription) {
                 if n["udp"] == false {
                     visible["udp"] = json!(false);
                 }
@@ -261,7 +272,8 @@ impl Config {
             out["udp"] = json!(true);
         }
         let mut v = json!({
-            "redir-port":17941,"allow-lan":true,"bind-address":"*","log-level":"error",
+            "external-controller-unix":crate::activity::CONTROL,
+            "listeners":[{"name":"phoneproxy-local","type":"socks","listen":"127.0.0.1","port":crate::rules::SOCKS,"udp":false}],"allow-lan":true,"bind-address":"*","log-level":"error",
             "find-process-mode":"off","ipv6":true,"mode":"rule","profile":{"store-selected":false},
             "proxies":[out],"rules":["MATCH,PhoneProxy","MATCH,REJECT"]
         });

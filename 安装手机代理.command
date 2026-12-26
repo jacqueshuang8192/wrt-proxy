@@ -44,6 +44,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 for cmd in ubus nft jsonfilter ip sha256sum fw4; do
 	command -v "$cmd" >/dev/null || { echo "缺少 $cmd，请检查固件依赖。" >&2; exit 1; }
 done
+command -v curl >/dev/null || echo '订阅拉取和出口检测建议安装 curl 与 ca-bundle。' >&2
 [ -d /www/luci-static/resources ] || { echo '请先安装 LuCI。' >&2; exit 1; }
 if command -v apk >/dev/null; then kind=apk
 elif command -v opkg >/dev/null; then kind=ipk
@@ -67,7 +68,7 @@ ram=$(df -k /tmp | awk 'END {print $(NF-2)}')
 mem=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 echo "架构 $arch，包格式 $kind，闪存可用 ${flash} KiB，内存可用 ${mem} KiB。" >&2
 if [ "$variant" = arm64 ]; then
-	# About 22 MiB in /usr, 60 MiB in tmpfs, and room for the running core.
+	# Leave room for the compressed core, the Rust program and LuCI.
 	[ "$flash" -ge 26624 ] || { echo '完整版建议至少留出 26 MiB 闪存。可先安装外置 Mihomo，再使用精简版。' >&2; exit 1; }
 	if [ ! -x /var/run/phoneproxy/mihomo ]; then
 		[ "$ram" -ge 65536 ] && [ "$mem" -ge 98304 ] ||
@@ -75,7 +76,7 @@ if [ "$variant" = arm64 ]; then
 	fi
 	[ "$ram" -ge 24576 ] || { echo '上传完整版需要约 24 MiB 临时空间。' >&2; exit 1; }
 else
-	[ "$flash" -ge 2048 ] || { echo 'Rust 精简版建议至少留出 2 MiB 闪存。' >&2; exit 1; }
+	[ "$flash" -ge 4096 ] || { echo 'Rust 精简版建议至少留出 4 MiB 闪存。' >&2; exit 1; }
 fi
 printf '%s/%s\n' "$variant" "$kind"
 CHECK
@@ -88,6 +89,17 @@ case "$probe" in
 esac
 file=$(awk -v dir="${probe%/*}/" -v ext=".$kind" 'index($2,dir)==1 && substr($2,length($2)-3)==ext {print $2}' "$dist/SHA256SUMS")
 case "$file" in ''|*..*|*[!a-zA-Z0-9_./-]*) fail '安装清单缺失或包含多个同类文件。';; esac
+signed=0
+if [ "$kind" = apk ]; then
+	version=${file##*/luci-app-phoneproxy-}
+	candidate="luci-app-phoneproxy-${probe%/*}-signed-$version"
+	if [ -f "$dist/signed/$candidate" ]; then
+		dist=$dist/signed
+		file=$candidate
+		signed=1
+		printf '找到同版本签名包，将使用路由器已信任的公钥验签。\n'
+	fi
+fi
 hash=$(awk -v f="$file" '$2==f {print $1}' "$dist/SHA256SUMS")
 case "$hash" in ''|*[!a-f0-9]*) fail '校验文件无效。';; esac
 [ "${#hash}" -eq 64 ] || fail 'SHA-256 长度异常。'
@@ -101,7 +113,7 @@ fi
 printf '正在上传并安装 %s\n' "$file"
 # The only substituted values are a fixed package format and a hex digest.
 # shellcheck disable=SC2016
-remote "set -eu; kind=$kind; expected=$hash;"'
+remote "set -eu; kind=$kind; signed=$signed; expected=$hash;"'
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 work=$(mktemp -d /tmp/phoneproxy-install.XXXXXXXX)
@@ -112,7 +124,12 @@ trap "exit 1" HUP INT TERM
 cat > "$pkg"
 echo "$expected  $pkg" | sha256sum -c - || exit 1
 if [ "$kind" = apk ]; then
-	apk --no-network --repositories-file /dev/null add --allow-untrusted "$pkg"
+	if [ "$signed" = 1 ]; then
+		apk verify "$pkg"
+		apk --no-network --repositories-file /dev/null add "$pkg"
+	else
+		apk --no-network --repositories-file /dev/null add --allow-untrusted "$pkg"
+	fi
 else
 	opkg install "$pkg"
 fi

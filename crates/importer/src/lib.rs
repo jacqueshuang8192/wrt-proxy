@@ -1,4 +1,5 @@
 //! Offline LuCI import logic. The WASM module has no networking or filesystem imports.
+mod links;
 use percent_encoding::percent_decode_str;
 use phoneproxy_common::{normalize_mac, valid_host, NODE_LIMIT};
 use serde_json::{json, Value};
@@ -22,6 +23,12 @@ fn parse_nodes(source: &str) -> Result<Value> {
     }
     if source.len() > INPUT_LIMIT {
         return Err("配置超过 2 MiB，请只粘贴节点部分。");
+    }
+    if let Some(list) = links::list(source) {
+        if list.is_empty() {
+            return Err("未找到支持的节点链接。可尝试使用 Clash Meta 格式订阅。");
+        }
+        return Ok(Value::Array(list));
     }
     let mut budget = serde_saphyr::budget::Budget::default();
     budget.max_depth = 48;

@@ -1,14 +1,16 @@
-# 手机代理 · luci-app-phoneproxy 1.2.0
+# 手机代理 · luci-app-phoneproxy 1.3.0
 
 在路由器上选择一台或多台手机，让选中的设备通过同一个 Mihomo 节点上网。其他设备维持原有网络设置。手机不需要安装客户端，也无需手动设置系统代理。
 
-**1.2.0 采用 Rust。** 路由器上的 Rust 原生程序负责设备发现、策略校验、规则生成、配置保存和 Mihomo 进程管理。浏览器里的 Rust WebAssembly 模块处理 YAML、JSON、代理地址和 MAC 地址。LuCI 保留浏览器端 JavaScript 和 CSS，网络转发继续使用 Mihomo。项目构建及路由器运行均不需要 Node.js 或 npm。
+**1.3.0** 新增 HTTPS 订阅、按设备查看回传、出口检测、重连恢复和地址重新绑定。新版采用 Shadcn Admin 风格的独立 LuCI 面板，支持浅色、深色、手机抽屉导航和 Ctrl / ⌘ + K 搜索。
+
+路由器上的 Rust 原生程序负责设备发现、策略校验、规则生成、配置保存和 Mihomo 进程管理。浏览器里的 Rust WebAssembly 模块处理 YAML、JSON、代理地址和 MAC 地址。LuCI 保留浏览器端 JavaScript 和 CSS，网络转发继续使用 Mihomo。项目构建及路由器运行均不需要 Node.js 或 npm。
 
 [查看 GitHub 构建与下载](https://github.com/jacqueshuang8192/wrt-proxy/actions/workflows/openwrt.yml) · [Rust 后端](crates/phoneproxy/src/main.rs) · [Rust 导入器](crates/importer/src/lib.rs)
 
-![代理输入框、设备选择与保存栏](docs/luci-socks.png)
+![运行概览，数据来自双终端隔离测试](docs/luci-desktop.png)
 
-目标设备为 **中兴 ZTE ZXHN G7615AV5**，目标固件为 **ZWRT 25.12-SNAPSHOT r38569+1267-7e5ef9ddf2**，平台为 `zte/zx279133`。软件已在独立的 ARM64 OpenWrt 25.12.7 和 24.10.8 虚拟机上验证。尚未在中兴原机、7.3.10 定制内核或厂商 NPU 上实测。
+目标设备为 **中兴 ZTE ZXHN G7615AV5**，目标固件为 **ZWRT 25.12-SNAPSHOT r38569+1267-7e5ef9ddf2**，平台为 `zte/zx279133`。软件已在独立的 ARM64 OpenWrt 25.12.7 和 24.10.8 虚拟机上验证。真机表现会受无线驱动、NPU 和当前节点影响，请以「连接日志」中的实际下行数据及出口检测为准。
 
 ## 获取安装包
 
@@ -16,13 +18,13 @@
 
 | 管理器 | ARM64 完整版 | ARM64 已有 Mihomo |
 |---|---|---|
-| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.2.0-r1.apk` | `luci-app-phoneproxy-lite-1.2.0-r1.apk` |
-| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.2.0-r1_all.ipk` |
+| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.3.0-r1.apk` | `luci-app-phoneproxy-lite-1.3.0-r1.apk` |
+| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.3.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.3.0-r1_all.ipk` |
 
 - ZWRT 可能定制了软件包管理器。先在路由器 SSH 终端执行 `command -v apk || command -v opkg` 和 `uname -m`。显示 apk 和 aarch64 时，可选第一行的 ARM64 完整版。
 - [GitHub Actions 配置](.github/workflows/openwrt.yml)和[构建操作说明](docs/GitHub-Actions.md)均随源码提供。若只有源码，先运行工作流生成安装包。Mac 安装脚本需要离线 ZIP 内的 `dist` 目录。
-- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.0 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
-- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.2.0"`。
+- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 和 1.2.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
+- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.3.0"`。
 
 ## 在 Mac 上安装
 
@@ -31,7 +33,7 @@
 3. 输入 ZWRT 管理地址，例如 `192.168.1.1`，不带协议和路径。SSH 默认端口为 22。首次连接请确认主机指纹，按终端提示输入路由器密码。输入密码时屏幕不会显示字符。
 4. 看到安装成功后，刷新 LuCI，进入 **服务 → 手机代理**。若菜单暂未出现，重新登录一次。首次安装默认停用。
 
-脚本从旁边的 `dist` 目录选择安装包，检查路由器架构、LuCI、firewall4、可用空间和已有内核，上传前后核对 SHA-256。APK 安装在本地调用中允许这一份未签名的包，不修改软件源、签名设置、无线配置、DHCP 或默认路由。有 SSH 密钥时会优先使用系统 SSH 的现有配置。
+脚本从旁边的 `dist` 目录选择安装包，检查路由器架构、LuCI、firewall4、可用空间和已有内核，上传前后核对 SHA-256。若本地 `dist/signed/` 存在同版本的签名包，脚本优先选用，并要求路由器通过 `apk verify`。若签名验证失败，脚本会停止。GitHub 的离线包默认只包含未签名 APK，脚本对该文件单独允许安装。安装不修改软件源、全局签名设置、无线配置、DHCP 或默认路由。有 SSH 密钥时会优先使用系统 SSH 的现有配置。
 
 如果已在工程目录中，也可以运行以下命令。请换成自己的管理地址和 SSH 端口。
 
@@ -42,17 +44,40 @@ sh ./安装手机代理.command 192.168.1.1 22
 ## 第一次使用
 
 1. **确认路由器是手机的上网网关。** 如果中兴仅作桥接 AP，实际网关在另一台设备上，应在网关处部署。网关需能看到手机本身的源 MAC。
-2. 在手机当前 Wi-Fi 详情中查看私有地址或随机 MAC。建议将本网络的私有地址设为固定。DHCP 变化无需重新配置，手机轮换 MAC 后需要重新选择。
-3. 在「选择设备」中勾选手机。可按名称、IP、MAC 搜索，或切换「仅 Wi-Fi」「已选」筛选。无线驱动支持时会显示 Wi-Fi 名称。设备只显示为局域网也能使用。若列表里没有该手机，可手动输入当前网络的 MAC，再点击「添加」。
-4. 选择代理类型并填入自己的可用节点。安装包不提供上游代理账号。
-5. 第一次建议保留默认网络选项。点「保存并启用」后，重新打开手机上的应用并发起新连接。确认 TCP 连接数增加，再用另一台未选中的设备对照出口地址。切换代理前后已有连接可能保持原路径。
-6. 想恢复直连时点「停用代理」。此操作同时解除断线保护，保留配置供下次启用。
+2. 在「设备管理」勾选手机。可按名称、IP、MAC 搜索，或筛选「仅 Wi-Fi」和「已选」。手机未出现时可手动添加当前 Wi-Fi 详情页显示的 MAC 地址。
+3. 打开「节点与订阅」，拉取 HTTPS 订阅或填入自己的可用代理。安装包不提供代理账号。首次可先「仅保存」，回到「运行概览」点「检测出口」。
+4. 按需调整「网络设置」后点「保存并启用」。在手机上打开一个新网页，点「设备动态」中的手机查看该设备的日志。已有的应用连接可能仍走原路径。
+5. 「还原」撤销本次未保存的修改。「停用代理」同时解除断线保护，保留配置供下次启用。点侧栏底部「返回 LuCI」退出面板。
 
-**如何看状态。** 顶部显示路由器当前生效的出口和计数器。下方表单可先编辑，看到「未保存」时可点「还原」撤回本次编辑。停用代理后仍可继续编辑。密码框的眼睛按钮只显示刚输入的内容，不会从路由器读取已保存密码。
+### 断开 Wi-Fi 后重新连接
 
-![真实 LuCI 测试界面，设备名称和无线关联来自实验环境](docs/luci-desktop.png)
+- 手机继续使用相同的 MAC 且接入同一网桥时，已保存的选择持续生效。重新分配 IPv4 地址或使用不同 IPv6 地址均无需重新勾选。设备离线不会自动删除绑定。DHCP 租约和邻居表只能辅助判断在线情况。
+- 若手机轮换了私有 MAC，请先核对手机上显示的新地址，在「设备管理 → 已选」找到旧地址，点击「重新绑定」，选择新设备或手动输入地址，确认替换并保存。修改只作用于这条选择，旧地址从名单中移除。为避免错绑，插件不会根据同名或相同 IP 自动迁移。可在手机端将此 Wi-Fi 的私有地址设置为固定。
+- 运行中约每 10 秒检查一次插件自己的防火墙表及所需的 UDP 策略路由。丢失的表按原配置重建，冲突时报告异常，保留其他服务的规则。此过程无需打开页面。重建期间不保证已有连接连续或全程阻断直连。换到访客网桥、切换实际网关或手机改走移动数据时，原规则无法跟随。
 
-另有[配置导入](docs/luci-import.png)、[深色输入框](docs/luci-socks-dark.png)、[深色界面](docs/luci-dark.png)、[手机选择设备](docs/luci-mobile-devices.png)和[手机填写代理](docs/luci-mobile-settings.png)截图。截图中的地址只用于隔离测试。
+[设备管理](docs/luci-devices.png) · [手机端设备列表](docs/luci-mobile-devices.png) · [重新绑定](docs/luci-mobile-rebind.png)
+
+### 判断代理是否生效
+
+| 观察位置 | 能确认什么 |
+|---|---|
+| 运行概览 → 检测出口 | 路由器分别直连和通过节点请求 Cloudflare 的 HTTPS 检测地址。若有结果，显示两个出口 IP 和耗时。主检测失败会尝试 Google 的 204 地址，备用检测不会返回 IP。出口一致也可能是同一公网出口。 |
+| 设备动态 → 连接日志 | 查看选中手机的连接时间、来源、目标 IP 和端口、协议、发送与回传字节数。出现「已回传」表示代理路径收到了实际下行数据。网页是否加载、账号是否登录仍需应用自行确认。 |
+| 连接中、等待超时、无回传、连接失败 | 首次发送满 12 秒仍无下行会显示「等待超时」，稍后收到响应会更新。连接无下行即结束时显示「无回传」。先检测出口，再检查节点、DNS 和相关网络设置。 |
+| TCP 命中、UDP 转发或拦截、DNS 接管 | 防火墙计数，独立于日志。不能单凭命中判断节点是否成功。 |
+
+日志仅在本次服务的内存中保留最近 120 条，按最后活动时间保留 15 分钟。清空、重启或重新应用会移除当前日志。TCP 在内部 SOCKS 握手完成后统计，UDP 每约 2 秒采样，可能漏掉极短的连接。普通 DNS 与被阻止的 UDP 单独计数。日志不解析内容，不记录网页路径和密码。日志和检测结果含网络地址，请勿公开分享。点「暂停刷新」可稳定查看列表，暂停不会影响转发。
+
+[深色概览](docs/luci-dark.png) · [连接日志](docs/luci-logs.png) · [手机概览](docs/luci-mobile-home.png) · [手机日志](docs/luci-mobile-logs.png)
+
+### 拉取和更新订阅
+
+1. 在「节点与订阅 → 订阅」粘贴可信的公网 HTTPS 链接，点击「拉取节点」。需要路由器已安装 `curl` 和可用的 CA 证书（通常为 `ca-bundle`）。订阅由路由器直连拉取，不发送给第三方转换服务。
+2. 搜索并选择节点。可先「测试所选节点」，检测在临时回环实例中进行，保留现有分流和配置。确认后选择保存。拉取失败、预览或测试操作都不会自动切换手机的代理。
+3. 以后留空地址点「更新订阅」可手动重新拉取上次保存的链接。点「选择已拉取节点」可复用尚未过期的同源预览。预览有效期 30 分钟，保存在路由器私有内存盘目录，重启后失效。持久配置保存订阅链接及一个选中的节点。切换到其他来源并保存后不再保留该订阅链接。
+4. 支持 Clash / Mihomo YAML、JSON、常见 Base64 或多行节点 URI，例如 VLESS、VMess、Trojan、SS、Hysteria2、AnyTLS、SOCKS5 和 HTTP 的常用形式。上限 2 MiB，订阅最多返回 512 个节点。仅包含远程引用的配置需先展开。不能识别的格式可能被略过，优先使用包含完整节点的 Clash Meta 订阅。
+
+[订阅与测试](docs/luci-subscription.png) · [手机端订阅](docs/luci-mobile-settings.png) · [导入配置](docs/luci-import.png) · [手动代理](docs/luci-socks.png) · [深色输入框](docs/luci-socks-dark.png)
 
 ### 代理类型
 
@@ -62,7 +87,7 @@ sh ./安装手机代理.command 192.168.1.1 22
 | SOCKS5 | 填写域名或 IP、端口、可选的账号密码，或从 `socks5://` 链接填入。需要节点也支持 UDP 才能转发 UDP。 |
 | HTTP | 使用支持 CONNECT 的 HTTP 代理，可从 `http://` 和 `https://` 代理地址填入。HTTPS 代理使用 TLS 连接代理服务器。普通 HTTP 代理不转发 UDP。 |
 
-**Mihomo 导入范围** 浏览器通过 WebAssembly 本地解析，路由器只保存选中的单个出站节点。原配置的全局路由、代理组、控制端口、TUN、规则和远程订阅引用不会载入。若只有订阅链接，请先在现有客户端导出包含实际节点的配置。切换导入的节点时重新粘贴配置。文件上限 2 MiB，单个节点约 24 KiB。请仅导入可信来源的配置。
+**Mihomo 导入范围** 浏览器通过 WebAssembly 本地解析，路由器只保存选中的单个出站节点。原配置的全局路由、代理组、控制端口、TUN、规则和远程订阅引用不会载入。订阅链接请使用「订阅」页。切换导入的节点时重新粘贴配置。文件上限 2 MiB，单个节点约 24 KiB。请仅导入可信来源的配置。
 
 ### 网络选项
 
@@ -82,9 +107,9 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 | 文件位置 | 适用环境 | 大小 |
 |---|---|---|
-| `dist/arm64/*.apk` | 使用 apk 的 ARM64 固件，内置 Mihomo | 约 22.4 MiB |
-| `dist/arm64/*.ipk` | 使用 opkg 的 ARM64 固件，内置 Mihomo | 约 22.4 MiB |
-| `dist/lite/*.apk` 或 `*.ipk` | 已有兼容 Mihomo 可执行文件 | 约 610 KiB |
+| `dist/arm64/*.apk` | 使用 apk 的 ARM64 固件，内置 Mihomo | 约 22.8 MiB |
+| `dist/arm64/*.ipk` | 使用 opkg 的 ARM64 固件，内置 Mihomo | 约 22.8 MiB |
+| `dist/lite/*.apk` 或 `*.ipk` | 已有兼容 Mihomo 可执行文件 | 约 1 MiB |
 
 完整版内置 [Mihomo v1.19.36 Linux ARM64](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36)。内核压缩保存，启用时解压到内存盘，大小约 60.2 MiB。Mac 脚本首次安装完整版会检查至少 26 MiB 闪存、64 MiB 临时盘空间和 96 MiB 可用内存。内存盘占用系统 RAM。资源较紧张时优先复用已有内核。
 
@@ -92,14 +117,21 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 ### 手动安装
 
-在路由器执行 `command -v apk` 和 `command -v opkg` 确定包管理器。任选一个适用版本，在电脑上对照同一构建的 `SHA256SUMS` 校验，将该文件传到路由器 `/tmp/`。下面使用 GitHub 下载的完整版文件名。精简版请将 `arm64` 替换为 `lite`，从 Mac 离线包的 `dist/arm64/` 或 `dist/lite/` 手动取包时请使用实际文件名。在路由器 SSH 终端按包格式选择一条命令。优先使用 Mac 脚本，部分 LuCI 软件安装页面会拒绝本地未签名包。
+已使用本地密钥签名且路由器已信任对应公钥时，直接在 LuCI 上传签名 APK，或在路由器使用以下命令。所有 APK 均须先核对来源和校验值。[本地签名说明](docs/GitHub-Actions.md)列出了密钥和验证流程。
+
+```sh
+apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.3.0-r1.apk
+apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.3.0-r1.apk
+```
+
+未签名的 GitHub 构建请按以下方法安装。在路由器执行 `command -v apk` 和 `command -v opkg` 确定包管理器。任选一个适用版本，在电脑上对照同一构建的 `SHA256SUMS` 校验，将该文件传到路由器 `/tmp/`。下面使用 GitHub 下载的完整版文件名。精简版请将 `arm64` 替换为 `lite`，从 Mac 离线包的 `dist/arm64/` 或 `dist/lite/` 手动取包时请使用实际文件名。在路由器 SSH 终端按包格式选择一条命令。优先使用 Mac 脚本，部分 LuCI 软件安装页面会拒绝本地未签名包。
 
 ```sh
 # APK
-apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.2.0-r1.apk
+apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.3.0-r1.apk
 
 # IPK
-opkg install /tmp/luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk
+opkg install /tmp/luci-app-phoneproxy-arm64_1.3.0-r1_all.ipk
 ```
 
 手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。插件依赖 LuCI、firewall4、rpcd，以及 ubus、nft、ip、df 等系统命令。固件原有的 LuCI 和 firewall4 可能仍自行依赖 ucode，请保留这些系统组件。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**
@@ -114,7 +146,7 @@ opkg install /tmp/luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk
 | 运行中但计数为零 | 核对手机网关、MAC、入站设备和移动数据切换。重新打开应用发起新连接。中兴 NPU、硬件加速或流量分载可能使流量绕过标准规则，可在维护窗口临时关闭对应加速做对照。插件不会全局改动加速。 |
 | 计数增加但网页打不开 | 计数表示规则命中，不能证明上游能访问外网。检查代理账号、端口、TLS 开关和节点可达性。若刚启用代理 DNS，检查节点能否访问 Cloudflare DoH。 |
 | UDP 转发不可用 | 用默认的阻止公网 UDP 模式。确需 UDP 时使用与 ZWRT 内核完全匹配的 `kmod-nft-tproxy` 和依赖。检查策略路由表 163 及优先级 10942 有无冲突。 |
-| 代理异常或监听冲突 | 检查本机 17941、17942、17953 端口。插件不开放通用 HTTP、SOCKS 或控制面板端口。日常刷新使用 `fw4 reload`。如果曾整体清空防火墙规则，请重新应用设置。 |
+| 代理异常或监听冲突 | 检查回环 17939（临时检测）、17940（Mihomo）、透明 TCP 17941 和 18041–18071、UDP 17942、DNS 17953。若自动恢复仍失败，核对网桥及策略路由冲突后重新应用。 |
 | 停用后个别应用未恢复 | 重新建立连接，必要时手机断开再连接 Wi-Fi。为保护其他终端，插件不清空全局连接跟踪表。 |
 
 路由器 SSH 下查看状态、日志和规则。状态接口不返回密码或导入节点的完整配置。
@@ -122,6 +154,8 @@ opkg install /tmp/luci-app-phoneproxy-arm64_1.2.0-r1_all.ipk
 ```sh
 ubus call phoneproxy status
 ubus call phoneproxy devices
+ubus call phoneproxy activity
+ubus -t 28 call phoneproxy probe
 logread -e phoneproxy
 nft list table inet phoneproxy
 nft list table inet phoneproxy_lock
@@ -142,7 +176,7 @@ apk del luci-app-phoneproxy
 opkg remove luci-app-phoneproxy
 ```
 
-配置保存在 `/etc/phoneproxy/config.json`，权限为 0600，包含可读的节点凭据。请使用可信局域网和 HTTPS 管理页面，并妥善保管路由器备份。卸载会保留配置，重装可能恢复原先的启用状态。若要彻底删除凭据，卸载后执行 `rm -f /etc/phoneproxy/config.json`，另行处理已有备份。
+配置保存在 `/etc/phoneproxy/config.json`，权限为 0600，包含可读的节点凭据和所保存的订阅链接。请使用可信局域网和 HTTPS 管理页面，并妥善保管路由器备份。卸载会保留配置，重装可能恢复原先的启用状态。若要彻底删除凭据，卸载后执行 `rm -f /etc/phoneproxy/config.json`，另行处理已有备份。
 
 ## 开发与验证
 

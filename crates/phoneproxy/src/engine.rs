@@ -22,7 +22,7 @@ const TPROXY_ERR: &str =
     "当前固件无法使用 UDP TProxy。请安装与内核匹配的 kmod-nft-tproxy，或改为阻止 UDP。";
 const ROUTE_ERR: &str = "无法创建 UDP 策略路由，请检查路由表 163 和优先级 10942 是否冲突。";
 const LOCK_ERR: &str = "断线保护未能加载，请检查 nftables 和同名的 phoneproxy_lock 表。";
-const PORT_ERR: &str = "代理端口已被占用，请检查 17941、17942 和 17953。";
+const PORT_ERR: &str = "代理端口已被占用，请检查 17940、17942 和 17953。";
 const BIND_ERR: &str = "Mihomo 未能绑定所有监听端口，请检查内核、内存和端口。";
 const EXIT_ERR: &str = "Mihomo 已退出，等待服务恢复。";
 const INIT: &str = "/etc/init.d/phoneproxy";
@@ -181,6 +181,120 @@ fn add_routes(dev: &str) -> Result<()> {
     }
     Ok(())
 }
+// Netifd may remove rules bound to an interface while rebuilding a bridge.
+// Only recreate entries previously installed by this instance. Never flush
+// routes, restart the core or rewrite persistent settings on a reconnect.
+fn missing_rule(lines: &str, device: &str) -> Result<bool> {
+    let mut present = false;
+    let pref = format!("{PRIORITY}:");
+    let expected = [
+        pref.as_str(),
+        "from",
+        "all",
+        "fwmark",
+        MARK,
+        "iif",
+        device,
+        "lookup",
+        ROUTE,
+    ];
+    for line in lines.lines().filter(|line| conflict(line)) {
+        if present || !line.split_whitespace().eq(expected) {
+            return Err(ROUTE_ERR);
+        }
+        present = true;
+    }
+    Ok(!present)
+}
+fn repair_routes(device: &str) -> Result<bool> {
+    let mut changed = false;
+    for f in ["4", "6"] {
+        if !path(&format!("route{f}")).exists() || sys::text(&format!("rule{f}")) != device {
+            continue;
+        }
+        let af = format!("-{f}");
+        let rules = output("ip", &[&af, "rule", "show"]).ok_or(ROUTE_ERR)?;
+        let missing = missing_rule(&rules, device)?;
+        let route = output("ip", &[&af, "route", "show", "table", ROUTE]).unwrap_or_default();
+        if route.trim().is_empty() {
+            // "add" fails if a competing route has appeared in the meantime.
+            if !ip_route(&af, "add") {
+                return Err(ROUTE_ERR);
+            }
+            changed = true;
+        } else if route.trim().lines().count() != 1
+            || !route
+                .split_whitespace()
+                .take(4)
+                .eq(["local", "default", "dev", "lo"])
+        {
+            return Err(ROUTE_ERR);
+        }
+        if missing {
+            if !ip_rule(&af, "add", device) {
+                return Err(ROUTE_ERR);
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+fn reconcile(c: &Config) -> Result<bool> {
+    if sys::text("state") != "running" || core_pid().is_none() {
+        return Ok(false);
+    }
+    let tables = output("nft", &["list", "tables"]).ok_or(NFT_ERR)?;
+    let mut changed = false;
+    for (name, owned, lock) in [
+        (rules::LOCK, "owns_lock", true),
+        (rules::TABLE, "owns_table", false),
+    ] {
+        if (lock && !c.protect)
+            || !path(owned).exists()
+            || tables
+                .lines()
+                .any(|line| line.split_whitespace().eq(["table", "inet", name]))
+        {
+            continue;
+        }
+        let plan = path("live/restore.nft");
+        write(&plan, rules::recovery(c, lock).as_bytes())?;
+        if !nft(&plan, false) {
+            return Err(if lock { LOCK_ERR } else { NFT_ERR });
+        }
+        changed = true;
+    }
+    if !Path::new("/sys/class/net").join(&c.device).is_dir() {
+        return Err("正在等待入站设备恢复，请检查 LAN 网桥。");
+    }
+    if c.udp == Udp::Proxy && repair_routes(&c.device)? {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+pub(crate) fn maintain(c: &Config) {
+    let message = match reconcile(c) {
+        Ok(repaired) => {
+            if repaired {
+                let _ = write(
+                    &path("repaired"),
+                    crate::activity::now().to_string().as_bytes(),
+                );
+            }
+            ""
+        }
+        Err(e) => e,
+    };
+    if sys::text("repair-error") != message {
+        if message.is_empty() {
+            sys::remove("repair-error");
+        } else {
+            let _ = write(&path("repair-error"), message.as_bytes());
+        }
+    }
+}
+
 fn clear_routes() {
     for f in ["4", "6"] {
         let af = format!("-{f}");
@@ -236,8 +350,13 @@ fn cleanup() -> Result<()> {
     clear_routes();
     for f in [
         "pid",
+        "repair-error",
+        "repaired",
+        "live/restore.nft",
         "live/config.yaml",
         "live/active.nft",
+        "live/mihomo.sock",
+        "events.sock",
         "live/guard.nft",
         "live/block.nft",
     ] {
@@ -255,7 +374,7 @@ pub fn stopped() -> Result<()> {
     sys::state("stopped")
 }
 
-fn stop_child(child: &mut Child) {
+pub(crate) fn stop_child(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -270,7 +389,7 @@ fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn supervise(signals: &mut Signals, required: &[u16], child: &mut Child) -> Result<()> {
+fn supervise(signals: &mut Signals, c: &Config, required: &[u16], child: &mut Child) -> Result<()> {
     write(&path("pid"), child.id().to_string().as_bytes())?;
     let until = Instant::now() + Duration::from_secs(7);
     loop {
@@ -285,11 +404,12 @@ fn supervise(signals: &mut Signals, required: &[u16], child: &mut Child) -> Resu
         }
         sleep(Duration::from_millis(90));
     }
+    let _relay = crate::relay::Relay::start(c)?;
     if !nft(&path("live/active.nft"), false) {
         return Err(NFT_ERR);
     }
     sys::state("running")?;
-    // Wait for SIGCHLD or a procd shutdown. No background polling loop.
+    // The relay owns the periodic network checks. Wait for procd or our child.
     for sig in signals.forever() {
         if sig == SIGTERM || sig == SIGINT {
             return Ok(());
@@ -322,7 +442,7 @@ fn launch(signals: &mut Signals) -> Result<()> {
     let mut child = sys::core_command(&core, &live)
         .spawn()
         .map_err(|_| sys::CORE_ERROR)?;
-    let result = supervise(signals, &ports, &mut child);
+    let result = supervise(signals, &c, &ports, &mut child);
     stop_child(&mut child);
     result
 }
@@ -404,17 +524,38 @@ pub fn status() -> Value {
         ruleset = output("nft", &["list", "table", "inet", rules::TABLE]).unwrap_or_default();
         if core_pid().is_none() || !ruleset.contains("pp_tcp") || want_lock && !protected {
             state = "lost".into();
-            error = "代理进程或规则已丢失，请重新应用。".into();
+            error = "代理进程或规则已丢失，正在等待恢复。".into();
+        } else {
+            error = sys::text("repair-error");
+        }
+    }
+    let mut clients = serde_json::Map::new();
+    if let Ok(cfg) = sys::load() {
+        for (i, mac) in cfg.macs.iter().enumerate() {
+            clients.insert(mac.clone(), rules::counts(&ruleset, Some(i)));
         }
     }
     json!({"state":state,"error":error,"core":sys::core_path().unwrap_or_default(),
-        "counts":rules::counts(&ruleset),"protected":protected,"tproxy":tproxy(),
+        "counts":rules::counts(&ruleset,None),"perDevice":clients,"protected":protected,"tproxy":tproxy(),
+        "lastRepair":sys::text("repaired").parse::<u64>().ok(),
         "backend":"rust","version":env!("CARGO_PKG_VERSION")})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_only_missing_rules() {
+        let good = "10942: from all fwmark 0x40000000/0x40000000 iif br-lan lookup 163";
+        assert_eq!(missing_rule(good, "br-lan"), Ok(false));
+        assert_eq!(
+            missing_rule("32766: from all lookup main", "br-lan"),
+            Ok(true)
+        );
+        assert!(missing_rule(good, "other").is_err());
+        assert!(missing_rule(&format!("{good}\n{good}"), "br-lan").is_err());
+        assert!(missing_rule("10942: from all lookup 12", "br-lan").is_err());
+    }
     #[test]
     fn do_not_borrow_existing_rules() {
         assert!(conflict("10942: from all lookup main"));

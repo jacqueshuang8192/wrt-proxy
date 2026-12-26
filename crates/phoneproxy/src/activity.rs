@@ -1,0 +1,474 @@
+//! Short-lived connection metadata, kept only in the worker's memory.
+//! Never store data packets, credentials, HTTP paths or query strings.
+use crate::{config::Config, system as sys};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr},
+    os::unix::net::UnixStream,
+    sync::{
+        atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const EVENTS: &str = "events.sock";
+pub const CONTROL: &str = "/var/run/phoneproxy/live/mihomo.sock";
+pub const CONNECTED: u8 = 1;
+pub const CLOSED: u8 = 2;
+pub const REFUSED: u8 = 3;
+pub const TIMEOUT: u8 = 4;
+pub const BROKEN: u8 = 5;
+pub const LIMIT: u8 = 6;
+pub const NO_TARGET: u8 = 7;
+
+const COUNT: usize = 120;
+const TTL: u64 = 900;
+pub type Journal = Arc<Mutex<Book>>;
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Default)]
+pub struct Meter {
+    pub tx: AtomicU64,
+    pub rx: AtomicU64,
+    pub stage: AtomicU8,
+    pub last: AtomicU64,
+    pub first_tx: AtomicU64,
+}
+impl Meter {
+    pub fn update(&self, up: bool, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let t = now();
+        self.last.store(t, Relaxed);
+        if up {
+            if self.tx.fetch_add(n, Relaxed) == 0 {
+                self.first_tx.store(t, Relaxed);
+            }
+        } else {
+            self.rx.fetch_add(n, Relaxed);
+        }
+    }
+    pub fn status(&self, t: u64) -> (&'static str, &'static str) {
+        // A SOCKS handshake or a matching firewall counter never proves return traffic.
+        if self.rx.load(Relaxed) > 0 {
+            return ("received", "已收到代理下行数据");
+        }
+        match self.stage.load(Relaxed) {
+            CLOSED => ("empty", "连接已结束，未收到回传"),
+            REFUSED => ("failed", "节点拒绝或无法建立隧道"),
+            TIMEOUT => ("failed", "连接代理超时"),
+            BROKEN => ("failed", "连接中断，未收到回传"),
+            LIMIT => ("failed", "路由器并发连接已满"),
+            NO_TARGET => ("failed", "无法读取透明代理目标"),
+            _ if self.first_tx.load(Relaxed) > 0
+                && t.saturating_sub(self.first_tx.load(Relaxed)) >= 12 =>
+            {
+                ("waiting", "已发送数据，超过 12 秒无回传")
+            }
+            CONNECTED => ("pending", "已接入代理，等待回传"),
+            _ => ("pending", "正在建立连接"),
+        }
+    }
+}
+struct Entry {
+    stamp: u64,
+    id: u64,
+    flow: String,
+    mac: String,
+    source: IpAddr,
+    target: String,
+    meter: Arc<Meter>,
+}
+#[derive(Default)]
+pub struct Book {
+    items: VecDeque<Entry>,
+    next: u64,
+    cleared_udp: Vec<String>,
+}
+
+impl Book {
+    fn add(&mut self, mac: &str, src: IpAddr, target: String, flow: String) -> Arc<Meter> {
+        self.next = self.next.wrapping_add(1);
+        let meter = Arc::new(Meter::default());
+        self.items.push_front(Entry {
+            stamp: now(),
+            id: self.next,
+            flow,
+            mac: mac.into(),
+            source: src,
+            target,
+            meter: meter.clone(),
+        });
+        self.items.truncate(COUNT);
+        meter
+    }
+    pub fn tcp(&mut self, mac: &str, source: IpAddr, target: Option<SocketAddr>) -> Arc<Meter> {
+        self.add(
+            mac,
+            source.to_canonical(),
+            target.map(|t| t.to_string()).unwrap_or_default(),
+            String::new(),
+        )
+    }
+    pub fn prune(&mut self) {
+        let t = now();
+        self.items
+            .retain(|e| t.saturating_sub(e.stamp.max(e.meter.last.load(Relaxed))) < TTL);
+    }
+    pub fn clear(&mut self) {
+        self.cleared_udp.extend(
+            self.items
+                .iter()
+                .filter(|e| !e.flow.is_empty())
+                .map(|e| e.flow.clone()),
+        );
+        self.cleared_udp.truncate(COUNT * 2);
+        self.items.clear();
+    }
+    pub fn snapshot(&mut self) -> Value {
+        self.prune();
+        let t = now();
+        let entries: Vec<_> = self
+            .items
+            .iter()
+            .map(|e| {
+                let (state, detail) = e.meter.status(t);
+                json!({"id":e.id,"time":e.stamp,"last":e.meter.last.load(Relaxed).max(e.stamp),
+            "mac":e.mac,"source":e.source.to_string(),"target":e.target,
+            "protocol":if e.flow.is_empty(){"TCP"}else{"UDP"},
+            "upload":e.meter.tx.load(Relaxed),"download":e.meter.rx.load(Relaxed),
+            "state":state,"detail":detail})
+            })
+            .collect();
+        json!({"ok":true,"time":t,"entries":entries,"limit":COUNT,"seconds":TTL})
+    }
+    fn udp(&mut self, rows: &[Value], ips: &HashMap<IpAddr, String>, selected: &[String]) {
+        self.cleared_udp
+            .retain(|id| rows.iter().any(|r| r["id"] == *id));
+        for row in rows.iter().take(512) {
+            let meta = &row["metadata"];
+            if meta["network"] != "udp"
+                || !row["chains"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "PhoneProxy"))
+            {
+                continue;
+            }
+            let Some(src) = meta["sourceIP"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(|v| v.to_canonical())
+            else {
+                continue;
+            };
+            if src.is_loopback() || src.is_unspecified() {
+                continue;
+            }
+            let Some(mac) = ips.get(&src).filter(|m| selected.contains(m)).or_else(|| {
+                if selected.len() == 1 {
+                    selected.first()
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(id) = row["id"]
+                .as_str()
+                .filter(|i| !i.is_empty() && i.len() <= 80)
+            else {
+                continue;
+            };
+            if self.cleared_udp.iter().any(|i| i == id) {
+                continue;
+            }
+            let Some(ip) = meta["destinationIP"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            let port = meta["destinationPort"]
+                .as_str()
+                .and_then(|s| s.parse::<u16>().ok())
+                .or_else(|| {
+                    meta["destinationPort"]
+                        .as_u64()
+                        .and_then(|p| u16::try_from(p).ok())
+                })
+                .unwrap_or(0);
+            let meter = if let Some(entry) = self.items.iter().find(|e| e.flow == id) {
+                entry.meter.clone()
+            } else {
+                self.add(
+                    mac,
+                    src,
+                    SocketAddr::new(ip, port).to_string(),
+                    id.to_owned(),
+                )
+            };
+            let up = row["upload"].as_u64().unwrap_or_default();
+            let down = row["download"].as_u64().unwrap_or_default();
+            meter.update(true, up.saturating_sub(meter.tx.load(Relaxed)));
+            meter.update(false, down.saturating_sub(meter.rx.load(Relaxed)));
+            meter.stage.store(CONNECTED, Relaxed);
+        }
+    }
+}
+
+fn control(socket: &str, request: &str, seconds: u64) -> Option<(u16, Value)> {
+    let mut s = UnixStream::connect(socket).ok()?;
+    let deadline = Some(Duration::from_secs(seconds));
+    s.set_read_timeout(deadline).ok()?;
+    s.set_write_timeout(deadline).ok()?;
+    write!(
+        s,
+        "GET {request} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = Vec::new();
+    s.take(2 * 1024 * 1024).read_to_end(&mut response).ok()?;
+    let raw = std::str::from_utf8(&response).ok()?;
+    let (headers, body) = raw.split_once("\r\n\r\n")?;
+    let code = headers.split_whitespace().nth(1)?.parse().ok()?;
+    Some((code, serde_json::from_str(body).ok()?))
+}
+
+pub fn sample_udp(book: &Journal, selected: &[String]) {
+    let Some((200, report)) = control(CONTROL, "/connections", 2) else {
+        return;
+    };
+    let rows = report["connections"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut ips = HashMap::new();
+    if selected.len() > 1 && rows.iter().any(|v| v["metadata"]["network"] == "udp") {
+        for l in sys::output("ip", &["neigh", "show"])
+            .unwrap_or_default()
+            .lines()
+        {
+            let a: Vec<_> = l.split_whitespace().collect();
+            if let [addr, "dev", _, "lladdr", mac, ..] = a.as_slice() {
+                if let Ok(ip) = addr.parse() {
+                    ips.insert(ip, mac.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    if let Ok(mut b) = book.lock() {
+        b.udp(rows, &ips, selected);
+    }
+}
+
+pub fn read(clear: bool) -> Value {
+    let get = || -> Option<Value> {
+        let mut s = UnixStream::connect(sys::path(EVENTS)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        s.write_all(if clear { b"C" } else { b"R" }).ok()?;
+        let mut raw = Vec::new();
+        s.take(96 * 1024).read_to_end(&mut raw).ok()?;
+        serde_json::from_slice(&raw).ok()
+    };
+    get().unwrap_or_else(
+        || json!({"ok":false,"entries":[],"error":"日志服务尚未就绪，启用代理后再试。"}),
+    )
+}
+
+// Only fixed endpoints are probed. Neither the current subscription nor
+// a caller-provided URL can become a connectivity test target.
+fn trace(via: bool, port: u16) -> std::result::Result<IpAddr, &'static str> {
+    let mut cmd = sys::command("curl");
+    cmd.args([
+        "-q",
+        "--fail",
+        "--silent",
+        "--max-time",
+        "8",
+        "--connect-timeout",
+        "6",
+        "--max-filesize",
+        "8192",
+    ]);
+    if via {
+        cmd.args([
+            "--proxy",
+            &format!("socks5h://127.0.0.1:{port}"),
+            "--noproxy",
+            "",
+        ]);
+    } else {
+        cmd.args(["-4", "--noproxy", "*"]);
+    }
+    let result = cmd
+        .arg("https://www.cloudflare.com/cdn-cgi/trace")
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .map_err(|_| "缺少 curl")?;
+    if !result.status.success() {
+        return Err(match result.status.code() {
+            Some(28) => "请求超时，未收到 HTTPS 响应",
+            Some(35 | 60) => "HTTPS 握手或证书验证失败",
+            Some(6) => "域名解析失败",
+            Some(7 | 97) => "无法通过节点建立连接",
+            _ => "未取得出口响应",
+        });
+    }
+    String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("ip=")?.trim().parse().ok())
+        .ok_or("出口返回格式异常")
+}
+const PROBE_SOCKET: &str = "/var/run/phoneproxy/probe/check.sock";
+pub const PROBE_PORT: u16 = 17939;
+
+fn temporary(c: &Config) -> crate::config::Result<Value> {
+    use crate::ports::Listeners;
+    if Listeners::read(&[PROBE_PORT]).busy() {
+        return Err("本机检测端口 17939 正在使用。");
+    }
+    let dir = sys::path("probe");
+    sys::private_dir(&dir)?;
+    let mut cfg = c.mihomo()?;
+    let map = cfg.as_object_mut().ok_or("检测配置无效。")?;
+    for key in ["tproxy-port", "redir-port", "dns"] {
+        map.remove(key);
+    }
+    cfg["listeners"][0]["port"] = json!(PROBE_PORT);
+    cfg["allow-lan"] = json!(false);
+    cfg["external-controller-unix"] = json!(PROBE_SOCKET);
+    sys::remove("probe/check.sock");
+    sys::write(
+        &dir.join("config.yaml"),
+        &serde_json::to_vec(&cfg).map_err(|_| sys::WRITE_ERROR)?,
+    )?;
+    let core = sys::ensure_core()?;
+    let mut child = sys::core_command(&core, &dir)
+        .spawn()
+        .map_err(|_| sys::CORE_ERROR)?;
+    let until = Instant::now() + Duration::from_secs(4);
+    let result = loop {
+        if child.try_wait().map_or(true, |p| p.is_some()) || Instant::now() >= until {
+            break Err("节点参数不兼容，临时检测实例启动失败。");
+        }
+        if Listeners::read(&[PROBE_PORT]).owned_by(&[PROBE_PORT], child.id()) {
+            break Ok(measure(c, PROBE_PORT, PROBE_SOCKET));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    crate::engine::stop_child(&mut child);
+    result
+}
+
+pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
+    let _lock = sys::lock("probe.lock", false)?;
+    let request: Value = serde_json::from_str(raw).map_err(|_| "检测参数错误。")?;
+    let candidate = request["token"].as_str().is_some_and(|s| !s.is_empty());
+    if !candidate && c.enabled && sys::text("state") == "running" {
+        return Ok(measure(c, crate::rules::SOCKS, CONTROL));
+    }
+    let _guard = sys::lock("config.lock", false)?;
+    let cfg = if candidate {
+        let mut draft = c.clone();
+        draft.mode = crate::config::Mode::Subscription;
+        draft.enabled = false;
+        draft.udp = crate::config::Udp::Block;
+        draft.selection =
+            Some(serde_json::from_value(request).map_err(|_| "请从订阅列表选择节点。")?);
+        draft.next(c)?
+    } else {
+        c.clone()
+    };
+    if cfg.node.is_none() {
+        return Err("请先保存节点或从订阅中选择节点。");
+    }
+    let recycle = !c.enabled && !sys::path("mihomo").exists();
+    let mut test = temporary(&cfg);
+    // The check never changes the saved config, firewall, or active core.
+    for path in ["probe/config.yaml", "probe/check.sock", "probe/cache.db"] {
+        sys::remove(path);
+    }
+    if recycle {
+        sys::remove("mihomo");
+    }
+    if let Ok(report) = test.as_mut() {
+        report["revision"] = json!(c.revision);
+        report["preview"] = json!(candidate);
+    }
+    test
+}
+
+fn measure(c: &Config, port: u16, controller: &str) -> Value {
+    let (direct, proxied, elapsed) = std::thread::scope(|s| {
+        let h = s.spawn(|| trace(false, port));
+        let start = Instant::now();
+        let via = trace(true, port);
+        let elapsed = start.elapsed().as_millis() as u64;
+        (h.join().ok().and_then(|d| d.ok()), via, elapsed)
+    });
+    let mut report =
+        json!({"ok":true,"time":now(),"revision":c.revision,"direct":direct,"ms":elapsed});
+    match proxied {
+        Ok(ip) => {
+            report["proxy"] = json!(ip);
+            report["outcome"] = json!(match direct {
+                Some(d) if d == ip => "same",
+                Some(_) => "different",
+                None => "received",
+            });
+        }
+        Err(reason) => {
+            report["reason"] = json!(reason);
+            report["outcome"] = json!("failed");
+            if let Some((200,r))=control(controller,"/proxies/PhoneProxy/delay?timeout=4500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",6){
+                if let Some(delay)=r["delay"].as_u64(){report["outcome"]=json!("received");report["ms"]=json!(delay);report["reason"]=json!("备用 HTTPS 测试成功，未获取出口 IP");}
+            }
+        }
+    }
+    report
+}
+use std::time::Instant;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_false_positive() {
+        let mut book = Book::default();
+        let meter = book.tcp(
+            "aa",
+            "192.168.1.15".parse().unwrap(),
+            Some("198.51.100.2:80".parse().unwrap()),
+        );
+        meter.stage.store(CONNECTED, Relaxed);
+        meter.update(true, 512);
+        assert_eq!(meter.status(now()).0, "pending");
+        assert_eq!(meter.status(now() + 20).0, "waiting");
+        meter.stage.store(CLOSED, Relaxed);
+        assert_eq!(meter.status(now()).0, "empty");
+        meter.update(false, 6);
+        assert_eq!(book.snapshot()["entries"][0]["state"], "received");
+        book.clear();
+        assert!(book.items.is_empty());
+    }
+    #[test]
+    fn expiry_and_limit() {
+        let mut book = Book::default();
+        for _ in 0..COUNT + 4 {
+            book.tcp("aa", "192.168.1.15".parse().unwrap(), None);
+        }
+        assert_eq!(book.items.len(), COUNT);
+        book.items.front_mut().unwrap().stamp = 1;
+        book.prune();
+        assert_eq!(book.items.len(), COUNT - 1);
+    }
+}

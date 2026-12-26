@@ -67,6 +67,67 @@ def fingerprint():
     return router('sha256sum /etc/config/network /etc/config/firewall /etc/config/dhcp')
 
 
+def eventually(condition, timeout=17):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.5)
+    raise AssertionError(condition.__name__ + ' timed out')
+
+
+def verify_activity():
+    def observed():
+        rows = api('activity')['entries']
+        return {(r['mac'], r['protocol']) for r in rows if r['state'] == 'received'
+                and r['download'] > 0 and r['upload'] > 0} == {
+                    (m, p) for m in (MAC_A, MAC_B) for p in ('TCP', 'UDP')}
+    eventually(observed)
+    assert set(api('status')['perDevice']) == {MAC_A, MAC_B}
+    for row in api('activity')['entries']:
+        assert row['source'].endswith('03' if row['mac'] == MAC_A else '04')
+        assert row['target'].endswith(':8080' if row['protocol']=='TCP' else ':4242')
+        assert row['state'] != 'received' or row['download'] > 0
+    assert api('clear')['ok'] and not api('activity')['entries']
+    time.sleep(2.5)
+    assert not api('activity')['entries']
+    print('PASS  actual TCP and UDP return bytes attributed by device, clearing live records')
+
+
+def verify_reconnect():
+    config = api('get')['config']
+    pid = router('cat /var/run/phoneproxy/pid')
+    try:
+        run(A, 'ifdown wan')
+        router('echo 1 >/tmp/lab-phone-a-offline')
+        eventually(lambda: '192.168.50.103/' not in run(A, 'ip addr show eth1'))
+        assert not any(d['wifi'] and d['mac']==MAC_A for d in api('devices')['devices'])
+        assert api('get')['config']['macs'] == [MAC_A]
+        direct(B)
+    finally:
+        run(A, 'ifup wan')
+        router('rm -f /tmp/lab-phone-a-offline')
+    eventually(lambda: '192.168.50.103/' in run(A, 'ip addr show eth1') and
+               'tentative' not in run(A, 'ip -6 addr show eth1') and
+               '2001:db8:33::1 ' in run(A, 'ip -6 route show default'))
+    assert any(d['wifi'] and d['mac']==MAC_A for d in api('devices')['devices'])
+    probe(A, 'SOCKS5', 'SOCKS5-UDP')
+    direct(B)
+    assert api('get')['config'] == config and pid == router('cat /var/run/phoneproxy/pid')
+    print('PASS  client link down/up with hostapd loss, preserved selection and core')
+    # This only runs after verifying the disposable board, marker and lab MACs.
+    router('set -e; nft delete table inet phoneproxy; nft delete table inet phoneproxy_lock; '
+           'ip -4 rule del pref 10942; ip -6 route del local default dev lo table 163')
+    def recovered():
+        s = api('status')
+        return s.get('lastRepair') and s['state']=='running' and s['protected'] and not s['error']
+    eventually(recovered)
+    probe(A, 'SOCKS5', 'SOCKS5-UDP')
+    direct(B)
+    assert api('get')['config'] == config and pid == router('cat /var/run/phoneproxy/pid')
+    print('PASS  missing plugin tables, UDP route and policy rule recovered in place')
+
+
 def test():
     assert router('ubus call system board | jsonfilter -e "@.board_name"') == 'linux,dummy-virt'
     assert MAC_A.lower() in run(A,'cat /sys/class/net/eth1/address')
@@ -117,12 +178,16 @@ def test():
     apply('mihomo', node, udp='proxy', devices=(MAC_A,MAC_B))
     probe(A,'SOCKS5','SOCKS5-UDP')
     probe(B,'SOCKS5','SOCKS5-UDP')
+    verify_activity()
     apply('mihomo', None, udp='proxy')
+    verify_reconnect()
     changed = False
     try:
         run(A,'ip addr del 192.168.50.103/24 dev eth1 && ip addr add 192.168.50.133/24 dev eth1 && ip route replace default via 192.168.50.1 dev eth1')
         changed = True
         assert 'SOCKS5' in run(A,'/tmp/peer tcp 198.51.100.2:8080')
+        assert any(r['source']=='192.168.50.133' and r['mac']==MAC_A and r['download']>0
+                   for r in api('activity')['entries'])
     finally:
         if changed:
             run(A,'ip addr del 192.168.50.133/24 dev eth1 && ip addr add 192.168.50.103/24 dev eth1 && ip route replace default via 192.168.50.1 dev eth1')

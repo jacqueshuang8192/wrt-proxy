@@ -41,7 +41,7 @@ impl Listeners {
         !self.0.is_empty()
     }
     pub fn owned_by(&self, required: &[u16], pid: u32) -> bool {
-        if self.0.len() < required.len() * 2 {
+        if self.0.len() < required.len() {
             return false;
         }
         let inodes: HashSet<_> = fs::read_dir(format!("/proc/{pid}/fd"))
@@ -58,6 +58,9 @@ impl Listeners {
             .collect();
         required.iter().all(|p| {
             [true, false].into_iter().all(|tcp| {
+                if !tcp && matches!(*p, crate::rules::SOCKS | crate::activity::PROBE_PORT) {
+                    return true;
+                }
                 self.0
                     .iter()
                     .any(|&(t, port, inode)| t == tcp && *p == port && inodes.contains(&inode))
