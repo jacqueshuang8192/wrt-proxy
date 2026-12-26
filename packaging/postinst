@@ -1,0 +1,6 @@
+#!/bin/sh
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+rm -f /tmp/luci-indexcache.* /tmp/luci-indexcache
+/etc/init.d/phoneproxy enable
+/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart
+/etc/init.d/phoneproxy start

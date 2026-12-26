@@ -1,0 +1,132 @@
+name: Build OpenWrt packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openwrt-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Build and install APK + IPK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install ARM64 emulation and test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-data openssh-client shellcheck
+
+      - name: Build and check the LuCI view
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run bundle
+          npm test
+          sh -n 安装手机代理.command
+          shellcheck -s sh 安装手机代理.command
+          shellcheck -s busybox -e SC2034 root/etc/init.d/phoneproxy root/usr/share/phoneproxy/engine root/usr/libexec/rpcd/phoneproxy packaging/preinst-arm64 packaging/prerm packaging/postinst packaging/postrm
+
+      - name: Package and smoke test inside OpenWrt 25.12 and 24.10
+        run: python3 -u tools/ci.py
+
+      - name: Prepare direct downloads and checksums
+        run: |
+          python3 tools/release.py
+          (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist/downloads && sha256sum -c SHA256SUMS)
+
+      # archive: false uses the exact basename, so each of these paths must
+      # match a single, distinct file. No extra ZIP around an APK or IPK.
+      - name: Upload ARM64 APK
+        id: apk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/*-arm64-*.apk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload ARM64 IPK
+        id: ipk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/*-arm64_*.ipk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload lite APK
+        id: lite_apk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/*-lite-*.apk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload lite IPK
+        id: lite_ipk
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/*-lite_*.ipk
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload offline Mac installation bundle
+        id: offline
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/PhoneProxy-ZWRT-*.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload SHA-256 manifest
+        id: sums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/downloads/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Show package links
+        env:
+          APK: ${{ steps.apk.outputs.artifact-url }}
+          IPK: ${{ steps.ipk.outputs.artifact-url }}
+          LITE_APK: ${{ steps.lite_apk.outputs.artifact-url }}
+          LITE_IPK: ${{ steps.lite_ipk.outputs.artifact-url }}
+          OFFLINE: ${{ steps.offline.outputs.artifact-url }}
+          SUMS: ${{ steps.sums.outputs.artifact-url }}
+        run: |
+          {
+            echo '## 手机代理安装包'
+            echo '| 路由器使用的包管理器 | ARM64 内置 Mihomo | 已有 Mihomo |'
+            echo '| --- | --- | --- |'
+            echo "| apk（OpenWrt 25.12） | [下载 APK]($APK) | [精简 APK]($LITE_APK) |"
+            echo "| opkg（OpenWrt 24.10） | [下载 IPK]($IPK) | [精简 IPK]($LITE_IPK) |"
+            echo
+            echo "[Mac 离线安装包与源码]($OFFLINE) · [SHA-256]($SUMS)"
+            echo
+            echo '只安装一个对应的包。APK 是自建的未签名包，校验后可在路由器上用 apk add --allow-untrusted 安装。'
+          } >> "$GITHUB_STEP_SUMMARY"

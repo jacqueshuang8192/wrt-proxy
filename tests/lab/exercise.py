@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Functional test on four disposable QEMU guests. See tests/lab/README.md."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROUTER, PEER, A, B = (32122, 32222, 32322, 32422)
+MAC_A, MAC_B = '02:54:00:22:01:03', '02:54:00:22:01:04'
+DESTS = ('198.51.100.2', '[2001:db8:73::2]')
+if len(sys.argv) != 2:
+    sys.exit('usage: python3 tests/lab/exercise.py /path/to/disposable-lab-ssh-wrapper')
+wrapper = Path(sys.argv[1]).resolve()
+
+
+def run(port, cmd, *, stdin='', required=True):
+    r = subprocess.run([str(wrapper), cmd], text=True, input=stdin, capture_output=True,
+                       env=dict(os.environ, VM_PORT=str(port)), timeout=40)
+    if required and r.returncode:
+        raise RuntimeError((port, cmd, r.stderr))
+    return r.stdout.strip()
+
+
+def router(cmd):
+    return run(ROUTER, cmd)
+
+
+def api(method):
+    return json.loads(router('ubus -t 30 call phoneproxy ' + method))
+
+
+def submit(data, expected=True):
+    # Pass only lab data, through stdin, to the executable registered in rpcd.
+    msg = json.dumps({'config':json.dumps(data,ensure_ascii=False)}, ensure_ascii=False)
+    reply = json.loads(run(ROUTER, '/usr/libexec/rpcd/phoneproxy call save', stdin=msg))
+    assert reply['ok'] == expected, reply
+    return reply
+
+
+def apply(mode, node, *, devices=(MAC_A,), udp='block', dns='router', protect=True, **opts):
+    c = dict(api('get')['config'], enabled=True, mode=mode, node=node,
+             macs=list(devices), udp=udp, dns=dns, protect=protect)
+    result = submit({**c, **opts})
+    assert result['status']['state'] == 'running' and result['status']['protected'] == protect
+    return result['config']
+
+
+def probe(client, tcp, udp):
+    for ip in DESTS:
+        result = run(client, '/tmp/peer tcp ' + ip + ':8080', required=False)
+        if tcp == 'BLOCKED':
+            assert result.startswith('ERROR'), (client, ip, result)
+        else:
+            want = 'DIRECT' if tcp == 'DIRECT' else tcp + ' ' + ip + ':8080'
+            assert result == want, (client, ip, result, want)
+        result = run(client, '/tmp/peer udp ' + ip + ':4242')
+        assert result == udp, (client, ip, result, udp)
+
+
+def direct(client):
+    probe(client,'DIRECT','DIRECT-UDP')
+
+
+def fingerprint():
+    return router('sha256sum /etc/config/network /etc/config/firewall /etc/config/dhcp')
+
+
+def test():
+    assert router('ubus call system board | jsonfilter -e "@.board_name"') == 'linux,dummy-virt'
+    assert MAC_A.lower() in run(A,'cat /sys/class/net/eth1/address')
+    assert MAC_B.lower() in run(B,'cat /sys/class/net/eth1/address')
+    assert '198.51.100.2' in run(PEER,'ip -4 addr show eth1')
+    assert 'Lab-WiFi' in router('ubus call hostapd.phoneproxy_lab get_clients')
+    assert router('test -e /tmp/phoneproxy-disposable-lab && echo ok') == 'ok'
+    rows = api('devices')['devices']
+    assert {d['mac'] for d in rows if d['wifi']} == {MAC_A,MAC_B}
+    before = fingerprint()
+    api('disable')
+    direct(A)
+    direct(B)
+    print('PASS  two independent dual-stack clients, plus Wi-Fi inventory')
+    server = '198.51.100.2'
+    auth = {'server':server,'username':'demo','password':'t@#st-中文'}
+    c = apply('http', {**auth,'port':3129})
+    assert c['node']['hasPassword'] and 'password' not in c['node']
+    assert auth['password'] not in str(api('get'))
+    probe(A,'HTTP','BLOCKED')
+    direct(B)
+    c = submit({**c,'keepPassword':True})['config']
+    probe(A,'HTTP','BLOCKED')
+    submit({**c,'keepPassword':True,'node':{**c['node'],'port':3128}},False)
+    print('PASS  HTTP CONNECT, authentication, redaction and password reuse checks')
+    for bad in [{'macs':[]}, {'macs':['ff:ff:ff:ff:ff:ff']}, {'macs':['invalid']},
+                {'device':'wan'}, {'device':'br-lan '}, {'revision':-1},
+                {'node':{'server':'proxy.test:80','port':3128}}, {'node':{'server':'x','port':65536}},
+                {'mode':'http','udp':'proxy'}, {'udp':'direct','protect':True},
+                {'mode':'mihomo','node':{'type':'direct','name':'X','server':'bad','port':1}},
+                {'mode':'mihomo','node':{'type':'ss','name':'X','server':'bad','port':123}}]:
+        submit({**c,**bad},False)
+    assert api('get')['config'] == c
+    probe(A,'HTTP','BLOCKED')
+    print('PASS  input rejection, stale edits, no loss of the working node')
+    apply('socks5', {**auth,'port':1081}, devices=(MAC_B,), udp='proxy', dns='proxy')
+    direct(A)
+    probe(B,'SOCKS5','SOCKS5-UDP')
+    for server_ip in ['192.168.50.1','2001:db8:33::1']:
+        for client in (A,B):
+            assert '192.168.50.103' in run(client,'nslookup phone-a.lan ' + server_ip)
+    assert api('status')['counts']['dns'] == 2
+    count = int(run(PEER, 'grep -c "CONNECT 1.1.1.1:443" /tmp/fixture.log || true'))
+    run(B, 'nslookup test.example 192.168.50.1', required=False)
+    assert int(run(PEER, 'grep -c "CONNECT 1.1.1.1:443" /tmp/fixture.log')) > count
+    print('PASS  switching target, authenticated SOCKS5 TCP/UDP and selective DNS redirect')
+    node = {'name':'测试节点','type':'socks5','server':server,'port':1080}
+    apply('mihomo', node, udp='proxy', devices=(MAC_A,MAC_B))
+    probe(A,'SOCKS5','SOCKS5-UDP')
+    probe(B,'SOCKS5','SOCKS5-UDP')
+    apply('mihomo', None, udp='proxy')
+    changed = False
+    try:
+        run(A,'ip addr del 192.168.50.103/24 dev eth1 && ip addr add 192.168.50.133/24 dev eth1 && ip route replace default via 192.168.50.1 dev eth1')
+        changed = True
+        assert 'SOCKS5' in run(A,'/tmp/peer tcp 198.51.100.2:8080')
+    finally:
+        if changed:
+            run(A,'ip addr del 192.168.50.133/24 dev eth1 && ip addr add 192.168.50.103/24 dev eth1 && ip route replace default via 192.168.50.1 dev eth1')
+    router('fw4 reload')
+    probe(A,'SOCKS5','SOCKS5-UDP')
+    direct(B)
+    print('PASS  imported node, multiple devices, IPv4 address change, firewall reload')
+    for ipflag in ['-4','-6']:
+        assert router('ip ' + ipflag + ' rule show').count('10942:') == 1
+    router('kill "$(cat /var/run/phoneproxy/pid)"')
+    time.sleep(0.3)
+    assert api('status')['protected']
+    probe(A,'BLOCKED','BLOCKED')
+    direct(B)
+    for _ in range(20):
+        if api('status')['state'] == 'running':
+            break
+        time.sleep(0.5)
+    probe(A,'SOCKS5','SOCKS5-UDP')
+    print('PASS  fail-closed restart, unaffected second client and procd recovery')
+    c = apply('socks5', {'server':server,'port':1080}, udp='direct', protect=False)
+    probe(A,'SOCKS5','DIRECT-UDP')
+    assert not router('ip -4 route show table 163')
+    router('ip -4 route add 192.0.2.0/24 dev lo table 163')
+    try:
+        submit({**c,'udp':'proxy'},False)
+        assert '192.0.2.0/24' in router('ip -4 route show table 163')
+        assert api('get')['config'] == c
+        probe(A,'SOCKS5','DIRECT-UDP')
+    finally:
+        router('ip -4 route del 192.0.2.0/24 dev lo table 163')
+    print('PASS  opt-in UDP direct and rollback on existing policy route')
+    api('disable')
+    direct(A)
+    direct(B)
+    assert 'phoneproxy' not in router('nft list tables')
+    assert '10942:' not in router('ip rule; ip -6 rule')
+    assert 'mihomo' not in router('netstat -lnptu')
+    assert fingerprint() == before
+    print('PASS  cleanup, original firewall, DHCP and network files unchanged')
+
+
+if __name__ == '__main__':
+    test()

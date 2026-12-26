@@ -1,0 +1,10 @@
+This ARM64 variant includes the unmodified MetaCubeX Mihomo v1.19.36
+release for linux/arm64. Mihomo is licensed under the GNU GPL version 3.
+The corresponding upstream source, build files and binaries are available at
+https://github.com/MetaCubeX/mihomo/tree/v1.19.36
+https://github.com/MetaCubeX/mihomo/archive/refs/tags/v1.19.36.tar.gz
+https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.36
+SHA-256 of mihomo-linux-arm64-v1.19.36.gz:
+8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925
+The yaml JavaScript parser is distributed under the ISC license. Its
+copyright and license are included in phoneproxy/importer.js.

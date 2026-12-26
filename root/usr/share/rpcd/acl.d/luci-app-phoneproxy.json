@@ -1,0 +1,7 @@
+{
+  "luci-app-phoneproxy": {
+    "description": "按设备管理手机代理",
+    "read": { "ubus": { "phoneproxy": [ "get", "devices", "status" ] } },
+    "write": { "ubus": { "phoneproxy": [ "save", "disable" ] } }
+  }
+}

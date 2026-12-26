@@ -1,0 +1,8 @@
+{
+  "admin/services/phoneproxy": {
+    "title": "手机代理",
+    "order": 32,
+    "action": { "type": "view", "path": "phoneproxy" },
+    "depends": { "acl": [ "luci-app-phoneproxy" ] }
+  }
+}

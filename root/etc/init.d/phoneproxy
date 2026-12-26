@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+START=96
+STOP=10
+USE_PROCD=1
+PROG=/usr/share/phoneproxy/engine
+
+start_service() {
+	[ "$(jsonfilter -i /etc/phoneproxy/config.json -e '@.enabled' 2>/dev/null)" = true ] || { "$PROG" unprotect; return 0; }
+	"$PROG" protect || return 1
+	procd_open_instance
+	procd_set_param command "$PROG" run
+	procd_set_param file /etc/phoneproxy/config.json
+	procd_set_param respawn 3600 5 3
+	procd_set_param term_timeout 6
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	"$PROG" stopped || return 1
+	[ "${PP_RESTART:-0}" = 1 ] || "$PROG" unprotect
+}
+
+restart() {
+	# Preserve the optional forwarding guard across a service restart.
+	trap '' TERM
+	PP_RESTART=1
+	stop || return 1
+	trap - TERM
+	start
+}
+
+reload_service() {
+	restart
+}
