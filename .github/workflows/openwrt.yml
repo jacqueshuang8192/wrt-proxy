@@ -43,7 +43,7 @@ jobs:
           npm test
           sh -n 安装手机代理.command
           shellcheck -s sh 安装手机代理.command
-          shellcheck -s busybox -e SC2034 root/etc/init.d/phoneproxy root/usr/share/phoneproxy/engine root/usr/libexec/rpcd/phoneproxy packaging/preinst-arm64 packaging/prerm packaging/postinst packaging/postrm
+          shellcheck -s dash -e SC2034 root/etc/init.d/phoneproxy root/usr/share/phoneproxy/engine root/usr/libexec/rpcd/phoneproxy packaging/preinst-arm64 packaging/prerm packaging/postinst packaging/postrm
 
       - name: Package and smoke test inside OpenWrt 25.12 and 24.10
         run: python3 -u tools/ci.py
