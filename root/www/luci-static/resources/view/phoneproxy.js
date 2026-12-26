@@ -7,7 +7,7 @@
 'require phoneproxy.admin as admin';
 
 const call = (method, params = []) => rpc.declare({ object: 'phoneproxy', method, params });
-const fetchSubscription = call('subscribe', ['url','cached']);
+const fetchSubscription = call('subscribe', ['url','cached','allowHttp']);
 const getSettings = call('get');
 const getDevices = call('devices');
 const getStatus = call('status');
@@ -471,7 +471,17 @@ return view.extend({
 		// Subscription credentials stay in the input until preview succeeds.
 		// Subsequent updates use the router's saved copy and an opaque preview ID.
 		let preview=null, fetching=false, fetchSeq=0;
-		const subscriptionURL=describe(input('subscription','https://…','password'),'HTTPS 订阅地址');
+		const subscriptionURL=describe(input('subscription','https://…','password'),'订阅地址');
+		const allowHttp=makeToggle('允许本次通过 HTTP 拉取',false,true);
+		allowHttp.box.id='pp-allow-http';
+		const transportWarning=el('p','','HTTP 会明文传输订阅链接和节点信息，途中可能被读取或篡改。优先使用 HTTPS。');
+		transportWarning.id='pp-http-risk';
+		allowHttp.box.setAttribute('aria-describedby',transportWarning.id);
+		const httpWarning=el('div','pp-http-warning',[
+			el('div','pp-row',[icon('alert'),el('strong','','当前订阅使用 HTTP')]),
+			transportWarning,allowHttp.label
+		]);
+		allowHttp.box.onchange=subscriptionState;
 		const subNote=el('div','pp-muted');
 		const subCurrent=el('div','pp-sub-current');
 		const nodeQuery=describe(input('sub-search','搜索节点名称或协议','search'),'搜索订阅节点');
@@ -491,12 +501,21 @@ return view.extend({
 		const pickAgain=button('选择已拉取节点','pp-secondary',()=>loadSubscription(true));
 		const linkField=field('订阅地址',subscriptionURL);
 		const subPanel=el('div','pp-subscription',[
-			subCurrent,linkField,el('div','pp-sub-buttons',[pullButton,pickAgain]),
-			subMessage,subResult,el('p','pp-muted','支持 Clash / Mihomo 配置和常见的 Base64 订阅。由路由器通过 HTTPS 拉取，保存后可直接更新。')
+			subCurrent,linkField,httpWarning,el('div','pp-sub-buttons',[pullButton,pickAgain]),
+			subMessage,subResult,el('p','pp-muted','支持 Clash / Mihomo 配置和常见的 Base64 订阅。由路由器拉取，选择节点并保存后生效。')
 		]);
 		function subMode(){return mode==='subscription';}
 		function selectedSubscription(){
 			return preview?.nodes?.find(n=>String(n.index)===nodeChoice.value);
+		}
+		function plainHTTP(){
+			const url=subscriptionURL.value.trim();
+			return url ? /^http:\/\//i.test(url) : saved.subscription?.scheme==='http';
+		}
+		function sourceLabel(src){
+			const plain=src.scheme==='http';
+			const port=src.port && src.port!==(plain?80:443) ? ':'+src.port : '';
+			return (plain?'HTTP':'HTTPS')+' · '+src.host+port;
 		}
 		function subscriptionState(){
 			const old=saved.mode==='subscription' && !!saved.subscription;
@@ -504,11 +523,15 @@ return view.extend({
 			subCurrent.hidden=!old;
 			const desc=saved.subscription;
 			if(old)subCurrent.replaceChildren(el('strong','',saved.node?.name||'已保存的节点'),
-				el('span','pp-muted',desc.host+' · '+desc.count+' 个节点 · '+new Date(desc.updated*1000).toLocaleString('zh-CN')));
-			subscriptionURL.placeholder=old?'留空更新当前订阅':'粘贴 HTTPS 订阅链接';
+				el('span','pp-muted',sourceLabel(desc)+' · '+desc.count+' 个节点 · '+new Date(desc.updated*1000).toLocaleString('zh-CN')));
+			subscriptionURL.placeholder=old?'留空更新当前订阅':'粘贴 HTTPS 或 HTTP 订阅链接';
+			httpWarning.hidden=!plainHTTP();
+			if(httpWarning.hidden)allowHttp.box.checked=false;
+			allowHttp.box.disabled=readonly||fetching;
 			pullButton.replaceChildren(icon(fetching?'loader':'reload'),fetching?'拉取中…':old&&!subscriptionURL.value?'更新订阅':'拉取节点');
 			pullButton.setAttribute('aria-busy',String(fetching));
-			pullButton.disabled=pickAgain.disabled=fetching||readonly;
+			pickAgain.disabled=fetching||readonly;
+			pullButton.disabled=fetching||readonly||(!httpWarning.hidden&&!allowHttp.box.checked);
 			subscriptionURL.disabled=fetching||readonly;
 			subResult.hidden=!preview;
 		}
@@ -525,7 +548,7 @@ return view.extend({
 			}
 			nodeChoice.disabled=!choices.length;
 			testCandidate.disabled=readonly||!selectedSubscription();
-			subNote.textContent=preview.source.host+' · '+choices.length+' / '+preview.nodes.length+' 个节点'+
+			subNote.textContent=sourceLabel(preview.source)+' · '+choices.length+' / '+preview.nodes.length+' 个节点'+
 				(preview.skipped?' · 跳过 '+preview.skipped+' 项':'');
 			updateTransport();
 		}
@@ -538,13 +561,15 @@ return view.extend({
 			if(fetching||readonly||busy)return;
 			const url=subscriptionURL.value.trim();
 			if(!url&&!saved.subscription) {invalid(subscriptionURL,'请先粘贴订阅链接。');return;}
-			if(url&&!url.startsWith('https://')) {invalid(subscriptionURL,'目前仅支持 HTTPS 订阅。');return;}
+			if(url&&!/^https?:\/\//i.test(url)) {invalid(subscriptionURL,'请粘贴以 https:// 或 http:// 开头的订阅地址。');return;}
+			const plain=!cached&&plainHTTP();
+			if(plain&&!allowHttp.box.checked){allowHttp.box.focus();return;}
 			const seq=++fetchSeq;
 			fetching=true;subscriptionState();showStatus(status);
 			subMessage.textContent=cached?'正在读取节点…':'正在下载并解析订阅…';
 			subMessage.dataset.error='no';
 			try {
-				const resp=await fetchSubscription(url,cached);
+				const resp=await fetchSubscription(url,cached,plain);
 				if(seq!==fetchSeq)return;
 				if(!resp?.ok||!resp.nodes?.length)throw new Error(resp?.error||'未找到可用的订阅节点。');
 				preview=resp;
@@ -559,11 +584,12 @@ return view.extend({
 				subMessage.textContent=e.message||'订阅没有更新，当前节点保持不变。';
 			} finally{
 				if(seq===fetchSeq){
+					allowHttp.box.checked=false;
 					fetching=false;subscriptionState();showStatus(status);
 				}
 			}
 		}
-		subscriptionURL.oninput=()=>{clearPreview();subMessage.textContent='';subscriptionState();updateDraft();};
+		subscriptionURL.oninput=()=>{allowHttp.box.checked=false;clearPreview();subMessage.textContent='';subscriptionState();updateDraft();};
 		subscriptionURL.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();pullButton.click();}};
 		nodeQuery.oninput=()=>selectPreview();
 		nodeChoice.onchange=()=>{testCandidate.disabled=readonly||!selectedSubscription();updateTransport();};
@@ -796,6 +822,7 @@ return view.extend({
 		function changeMode(key) {
 			if (mode !== key) {
 				error.hidden = true;
+				allowHttp.box.checked=false;
 				for (const ctl of [password,url,subscriptionURL]) ctl.dispatchEvent(new Event('pp-reset'));
 			}
 			mode = key;
@@ -817,7 +844,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.3.0')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.3.1')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);
 			repairNote.hidden=!s.lastRepair;
@@ -843,7 +870,7 @@ return view.extend({
 			search.value = mac.value = url.value = password.value = raw.value = macError.textContent = '';
 			manualDevice.open = paste.open = false;
 			scope.value = 'all';
-			fetchSeq++;fetching=false;clearPreview();subscriptionURL.value='';subMessage.textContent='';
+			fetchSeq++;fetching=false;allowHttp.box.checked=false;clearPreview();subscriptionURL.value='';subMessage.textContent='';
 			subscriptionURL.dispatchEvent(new Event('pp-reset'));
 			const manualNode = ['http','socks5'].includes(saved.mode) ? saved.node : null;
 			savedNode = saved.mode === 'mihomo' ? saved.node : null;

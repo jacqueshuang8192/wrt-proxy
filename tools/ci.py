@@ -126,10 +126,15 @@ class Guest:
             raise RuntimeError('Rust rpcd binary is absent or has the wrong version')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
-        blocked = json.dumps({'url': 'https://127.0.0.1/invalid'})
-        denied = json.loads(self.run('ubus call phoneproxy subscribe ' + shlex.quote(blocked)))
-        if denied.get('ok') is not False or '127.0.0.1' in str(denied):
-            raise RuntimeError('Private subscription destination was accepted or reflected')
+        for request, expected in [
+            ({'url':'https://127.0.0.1/invalid'}, '内网'),
+            ({'url':'http://127.0.0.1:8080/invalid', 'allowHttp':True}, '内网'),
+            ({'url':'http://feed.example:11111/invalid'}, '确认'),
+        ]:
+            denied = json.loads(self.run('ubus call phoneproxy subscribe ' + shlex.quote(json.dumps(request))))
+            if (denied.get('ok') is not False or expected not in denied.get('error', '')
+                    or 'invalid' in str(denied) or '127.0.0.1' in str(denied)):
+                raise RuntimeError('Subscription destination was accepted, reflected or not checked')
         if full:
             # The test interface and address are synthetic. No client traffic
             # is sent to the upstream. All guest networking is restricted.

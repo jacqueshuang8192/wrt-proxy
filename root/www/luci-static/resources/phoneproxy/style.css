@@ -281,6 +281,11 @@
 .pp .pp-sub-current,.pp .pp-current .pp-identity { display:grid; gap:5px; }
 .pp .pp-current .pp-identity { flex:1; }
 .pp .pp-sub-buttons { flex-wrap:wrap; }
+.pp .pp-http-warning { padding:13px 15px 9px; margin:0 0 16px; border-radius:8px; color:var(--amber); background:var(--yellowBg); }
+.pp .pp-http-warning .pp-row { gap:7px; }
+.pp .pp-http-warning p { margin:6px 0; font-size:13px; line-height:1.55; }
+.pp .pp-http-warning .pp-check { color:var(--ink); min-height:39px; }
+.pp .pp-http-warning .pp-square { flex:none; background:var(--field); }
 .pp .pp-sub-feedback:not(:empty) { margin-top:12px; color:var(--positive); }
 .pp .pp-sub-feedback[data-error=yes]:not(:empty) { color:var(--danger); }
 .pp .pp-sub-results { display:grid; gap:11px; margin-top:16px; align-items:start; justify-items:start; }

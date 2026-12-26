@@ -1,5 +1,5 @@
-//! Pull a user-supplied HTTPS subscription into a private preview. Only the
-//! chosen node and the refresh URL survive reboot. Never echo credentials.
+//! Pull a public subscription into a private preview. HTTP requires explicit
+//! consent for each pull and TLS must never be downgraded by a redirect.
 use crate::{
     config::{self, Config, Mode, Result, Udp},
     system as sys,
@@ -15,8 +15,10 @@ use std::{
 };
 
 const MAX: usize = 2 * 1024 * 1024;
-const BAD: &str = "请输入完整的公网 HTTPS 订阅链接，不包含账号、片段或空格。";
-const PRIVATE: &str = "订阅地址必须指向公网 HTTPS 服务，内网和本机地址不可用。";
+const BAD: &str = "请输入完整的公网 HTTP 或 HTTPS 订阅链接，不包含账号、片段或空格。";
+const PRIVATE: &str = "订阅地址必须指向公网服务，内网和本机地址不可用。";
+const CONSENT: &str = "HTTP 会明文传输订阅链接和节点信息，请先确认允许本次 HTTP 拉取。";
+const DOWNGRADE: &str = "已阻止从 HTTPS 跳转到明文 HTTP，请检查订阅链接。";
 const DOWNLOAD: &str = "拉取失败，请检查订阅链接和路由器网络。已保留原设置。";
 const EXPIRED: &str = "订阅预览已更新或过期，请重新拉取并选择节点。";
 const CACHE: &str = "catalog.json";
@@ -50,8 +52,10 @@ fn now() -> u64 {
 }
 impl Source {
     pub fn public(&self) -> Value {
-        let host = authority(&self.url).map_or("", |x| x.0);
-        json!({"host":host,"updated":self.updated,"count":self.count})
+        let (host, scheme, port) = authority(&self.url)
+            .map(|a| (a.host, a.scheme, a.port))
+            .unwrap_or(("", "", 0));
+        json!({"host":host,"scheme":scheme,"port":port,"updated":self.updated,"count":self.count})
     }
 }
 fn public_ip(ip: IpAddr) -> bool {
@@ -79,7 +83,14 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn authority(url: &str) -> Result<(&str, u16)> {
+#[derive(Debug, PartialEq)]
+struct Endpoint<'a> {
+    scheme: &'static str,
+    host: &'a str,
+    port: u16,
+}
+
+fn authority(url: &str) -> Result<Endpoint<'_>> {
     if !url.is_ascii()
         || url.len() > 4096
         || url
@@ -88,26 +99,29 @@ fn authority(url: &str) -> Result<(&str, u16)> {
     {
         return Err(BAD);
     }
-    let host = url
-        .strip_prefix("https://")
-        .ok_or(BAD)?
-        .split(['/', '?'])
-        .next()
-        .ok_or(BAD)?;
+    let (protocol, rest) = url.split_once("://").ok_or(BAD)?;
+    let (scheme, default_port) = if protocol.eq_ignore_ascii_case("https") {
+        ("https", 443)
+    } else if protocol.eq_ignore_ascii_case("http") {
+        ("http", 80)
+    } else {
+        return Err(BAD);
+    };
+    let host = rest.split(['/', '?']).next().ok_or(BAD)?;
     let (name, p) = if let Some((n, p)) = host.rsplit_once(':') {
         if !p.bytes().all(|b| b.is_ascii_digit()) {
             return Err(BAD);
         }
         (n, p.parse::<u16>().ok().filter(|p| *p != 0).ok_or(BAD)?)
     } else {
-        (host, 443)
+        (host, default_port)
     };
     if !phoneproxy_common::valid_host(name)
         || !name.contains('.')
         || name.ends_with('.')
         || name.contains(':')
-        || name.ends_with(".local")
-        || name.ends_with(".lan")
+        || name.to_ascii_lowercase().ends_with(".local")
+        || name.to_ascii_lowercase().ends_with(".lan")
         || name
             .split('.')
             .any(|p| p.starts_with("0x") || p.starts_with("0X"))
@@ -119,16 +133,35 @@ fn authority(url: &str) -> Result<(&str, u16)> {
             return Err(PRIVATE);
         }
     }
-    Ok((name, p))
+    Ok(Endpoint {
+        scheme,
+        host: name,
+        port: p,
+    })
+}
+
+fn checked_hop(url: &str, allow_http: bool, tls_seen: bool) -> Result<Endpoint<'_>> {
+    let endpoint = authority(url)?;
+    if endpoint.scheme == "http" {
+        if tls_seen {
+            return Err(DOWNGRADE);
+        }
+        if !allow_http {
+            return Err(CONSENT);
+        }
+    }
+    Ok(endpoint)
 }
 
 // Resolve, validate and pin each hop. curl sees no subscription token in
 // argv or the environment, and cannot follow an unchecked redirect.
-fn fetch(url: &str) -> Result<String> {
+fn fetch(url: &str, allow_http: bool) -> Result<String> {
     let mut current = url.to_owned();
     let start = Instant::now();
+    let mut tls_seen = false;
     for _ in 0..4 {
-        let (host, port) = authority(&current)?;
+        let Endpoint { host, port, scheme } = checked_hop(&current, allow_http, tls_seen)?;
+        tls_seen |= scheme == "https";
         let ips: Vec<_> = (host, port)
             .to_socket_addrs()
             .map_err(|_| "无法解析订阅服务器的域名。")?
@@ -156,7 +189,7 @@ fn fetch(url: &str) -> Result<String> {
                 "--silent",
                 "--globoff",
                 "--proto",
-                "=https",
+                if tls_seen { "=https" } else { "=http" },
                 "--noproxy",
                 "*",
                 "--compressed",
@@ -283,14 +316,13 @@ pub fn pull(raw: &str) -> Result<Value> {
         url: String,
         #[serde(default)]
         cached: bool,
+        #[serde(default, rename = "allowHttp")]
+        allow_http: bool,
     }
     let form: Request = serde_json::from_str(raw).map_err(|_| BAD)?;
     let _lock = sys::lock("subscribe.lock", false)?;
     let url = if form.url.trim().is_empty() {
-        sys::load()?
-            .subscription
-            .ok_or("请先输入 HTTPS 订阅链接。")?
-            .url
+        sys::load()?.subscription.ok_or("请先输入订阅链接。")?.url
     } else {
         form.url.trim().to_owned()
     };
@@ -301,7 +333,7 @@ pub fn pull(raw: &str) -> Result<Value> {
         }
         return Ok(c.response());
     }
-    let raw = fetch(&url)?;
+    let raw = fetch(&url, form.allow_http)?;
     let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| DOWNLOAD)?;
     let c = Catalog::parse(url, &raw, id.trim().to_owned())?;
     sys::write(
@@ -309,6 +341,21 @@ pub fn pull(raw: &str) -> Result<Value> {
         &serde_json::to_vec(&c).map_err(|_| DOWNLOAD)?,
     )?;
     Ok(c.response())
+}
+
+/// A local, read-only diagnostic. Do not generate a token, use or replace
+/// the preview cache, return node details, or open a connection to any node.
+pub fn check(url: &str, allow_http: bool) -> Result<Value> {
+    let url = url.trim();
+    let raw = fetch(url, allow_http)?;
+    let catalog = Catalog::parse(url.to_owned(), &raw, String::new())?;
+    let mut types = std::collections::BTreeMap::new();
+    for node in &catalog.nodes {
+        if let Some(protocol) = node["type"].as_str() {
+            *types.entry(protocol).or_insert(0_usize) += 1;
+        }
+    }
+    Ok(json!({"ok":true,"count":catalog.nodes.len(),"types":types,"skipped":catalog.skipped}))
 }
 pub fn resolve(next: &mut Config, old: &Config) -> Result<()> {
     // A request can reference a preview by opaque token and index. Neither a
@@ -347,9 +394,54 @@ pub fn expire() {
 mod tests {
     use super::*;
     #[test]
+    fn plain_http_is_per_request_and_cannot_downgrade_tls() {
+        let url = "http://1.1.1.1:11111/opaque/clmi.yaml?token=fixture";
+        assert_eq!(checked_hop(url, false, false), Err(CONSENT));
+        assert_eq!(checked_hop(url, true, true), Err(DOWNGRADE));
+        assert_eq!(checked_hop(url, false, true), Err(DOWNGRADE));
+        assert_eq!(
+            checked_hop(url, true, false).unwrap(),
+            Endpoint {
+                scheme: "http",
+                host: "1.1.1.1",
+                port: 11111
+            }
+        );
+        assert_eq!(authority("HTTP://feed.example/a").unwrap().port, 80);
+        assert_eq!(
+            checked_hop("https://feed.example/a", false, false)
+                .unwrap()
+                .port,
+            443
+        );
+        assert_eq!(
+            checked_hop("HTTPS://feed.example:8443/a", true, true)
+                .unwrap()
+                .port,
+            8443
+        );
+        let source = Source {
+            url: url.into(),
+            updated: 10,
+            count: 3,
+        };
+        assert_eq!(
+            source.public(),
+            json!({"host":"1.1.1.1","port":11111,"scheme":"http","updated":10,"count":3})
+        );
+        assert_eq!(check(url, false), Err(CONSENT));
+    }
+    #[test]
     fn block_local_and_ambiguous_destinations() {
         for u in [
-            "http://example.test",
+            "http://127.0.0.1:11111/clmi.yaml",
+            "http://localhost",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://intranet.LAN/",
+            "http://a.example:0/",
+            "http://a.example:65536/",
+            "http://user@a.example/",
             "https://127.0.0.1",
             "https://192.168.1.1/",
             "https://0x7f.1/",

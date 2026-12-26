@@ -82,7 +82,7 @@ fn rpc(method: &str) -> Result<Value, String> {
 }
 
 fn schema() -> Value {
-    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
 }
 
 fn main() -> ExitCode {
@@ -95,6 +95,19 @@ fn main() -> ExitCode {
     if action == "--version" {
         println!("phoneproxy {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if action == "check-subscription" {
+        let allow_http = args.next().as_deref() == Some("--allow-http");
+        return match system::read_request().and_then(|raw| subscription::check(&raw, allow_http)) {
+            Ok(reply) => {
+                println!("{reply}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                println!("{}", json!({"ok":false,"error":error}));
+                ExitCode::FAILURE
+            }
+        };
     }
     if let Err(msg) = system::private_dir(Path::new(system::RUN)) {
         eprintln!("{msg}");
@@ -147,6 +160,7 @@ mod tests {
             json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear"]}})
         );
         assert_eq!(schema().as_object().unwrap().len(), 9);
+        assert_eq!(schema()["subscribe"]["allowHttp"], false);
     }
     #[test]
     fn request_size_and_payload_errors_do_not_echo_credentials() {
