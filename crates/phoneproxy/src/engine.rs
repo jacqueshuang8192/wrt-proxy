@@ -88,6 +88,9 @@ pub fn protect() -> Result<()> {
 
 fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
     sys::private_dir(dir)?;
+    if let Some(policy) = &c.routing {
+        policy.link_data(dir)?;
+    }
     write(
         &dir.join("config.yaml"),
         &serde_json::to_vec(&c.mihomo()?).map_err(|_| sys::WRITE_ERROR)?,
@@ -113,18 +116,20 @@ fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
             return Err(LOCK_ERR);
         }
     }
-    let core = sys::ensure_core()?;
-    sys::test_core(&core, dir)?;
-    Ok(core)
+    sys::ensure_core()
 }
 
 pub fn preflight(c: &Config) -> Result<()> {
     if !Path::new("/sys/class/net").join(&c.device).is_dir() {
         return Err("所选入站设备不存在，请刷新列表。");
     }
-    let result = prepare(c, &path("check"));
+    // Validate before stopping an existing service. The new process loads
+    // its own configuration during startup, so running another "-t" there
+    // would build the entire GeoSite matcher a third time on every apply.
+    let check = path("check");
+    let result = prepare(c, &check).and_then(|core| sys::test_core(&core, &check));
     sys::remove("check/config.yaml");
-    result.map(|_| ())
+    result
 }
 
 fn ip_rule(af: &str, op: &str, dev: &str) -> bool {
@@ -353,6 +358,8 @@ fn cleanup() -> Result<()> {
         "repair-error",
         "repaired",
         "live/restore.nft",
+        "live/GeoSite.dat",
+        "live/Country.mmdb",
         "live/config.yaml",
         "live/active.nft",
         "live/mihomo.sock",
@@ -389,9 +396,15 @@ pub(crate) fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn supervise(signals: &mut Signals, c: &Config, required: &[u16], child: &mut Child) -> Result<()> {
+fn supervise(
+    signals: &mut Signals,
+    c: &Config,
+    required: &[u16],
+    child: &mut Child,
+    book: crate::activity::Journal,
+) -> Result<()> {
     write(&path("pid"), child.id().to_string().as_bytes())?;
-    let until = Instant::now() + Duration::from_secs(7);
+    let until = Instant::now() + Duration::from_secs(13);
     loop {
         if signals.pending().any(|s| s == SIGTERM || s == SIGINT) {
             return Ok(());
@@ -404,7 +417,7 @@ fn supervise(signals: &mut Signals, c: &Config, required: &[u16], child: &mut Ch
         }
         sleep(Duration::from_millis(90));
     }
-    let _relay = crate::relay::Relay::start(c)?;
+    let _relay = crate::relay::Relay::start(c, book)?;
     if !nft(&path("live/active.nft"), false) {
         return Err(NFT_ERR);
     }
@@ -439,11 +452,33 @@ fn launch(signals: &mut Signals) -> Result<()> {
     if signals.pending().any(|s| s == SIGTERM || s == SIGINT) {
         return Ok(());
     }
-    let mut child = sys::core_command(&core, &live)
-        .spawn()
-        .map_err(|_| sys::CORE_ERROR)?;
-    let result = supervise(signals, &c, &ports, &mut child);
+    let book = crate::activity::Book::journal(&c);
+    let mut cmd = sys::core_command(&core, &live);
+    if c.routing.as_ref().is_some_and(|p| p.active()) {
+        cmd.stdout(std::process::Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|_| sys::CORE_ERROR)?;
+    let log_thread = if let Some(pipe) = child.stdout.take() {
+        let logbook = book.clone();
+        let policy = c.routing.clone().unwrap_or_default();
+        match std::thread::Builder::new()
+            .name("pp-routes".into())
+            .spawn(move || crate::activity::observe_decisions(pipe, logbook, policy))
+        {
+            Ok(t) => Some(t),
+            Err(_) => {
+                stop_child(&mut child);
+                return Err("无法启动分流日志。");
+            }
+        }
+    } else {
+        None
+    };
+    let result = supervise(signals, &c, &ports, &mut child, book);
     stop_child(&mut child);
+    if let Some(thread) = log_thread {
+        let _ = thread.join();
+    }
     result
 }
 
@@ -475,7 +510,7 @@ pub fn activate(c: &Config) -> std::result::Result<(), String> {
     if !exec(INIT, &["enable"]) || !exec(INIT, &["restart"]) {
         return Err("无法启动 procd 服务。".into());
     }
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(16);
     while Instant::now() < until {
         sleep(Duration::from_millis(100));
         match sys::text("state").as_str() {

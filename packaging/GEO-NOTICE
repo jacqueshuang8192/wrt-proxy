@@ -1,0 +1,10 @@
+PhoneProxy includes unmodified GeoSite.dat and Country.mmdb snapshots from
+MetaCubeX/meta-rules-dat (release 2026-12-26, GPL-3.0 project), build and
+upstream data notices: https://github.com/MetaCubeX/meta-rules-dat
+Source snapshot: https://github.com/MetaCubeX/meta-rules-dat/tree/401afc32425fd96507007ce5ec3fd440a4566535
+GeoSite: https://github.com/v2fly/domain-list-community
+         https://github.com/felixonmars/dnsmasq-china-list
+GeoIP: https://github.com/Loyalsoldier/geoip
+This product includes GeoLite2 data created by MaxMind, available from
+https://www.maxmind.com/
+The database snapshots, unlike a user's saved rules, are replaced on upgrade.

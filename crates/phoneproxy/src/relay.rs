@@ -11,7 +11,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
+    sync::{atomic::Ordering::Relaxed, Arc},
     task::{Context, Poll},
     thread,
     time::Duration,
@@ -82,8 +82,9 @@ fn original(_: &TcpStream) -> Option<SocketAddr> {
     None
 }
 
-async fn tunnel(target: SocketAddr) -> io::Result<TcpStream> {
+async fn tunnel(target: SocketAddr, meter: &Meter) -> io::Result<TcpStream> {
     let mut upstream = TcpStream::connect(("127.0.0.1", rules::SOCKS)).await?;
+    meter.port.store(upstream.local_addr()?.port(), Relaxed);
     upstream.set_nodelay(true)?;
     upstream.write_all(&[5, 1, 0]).await?;
     let mut answer = [0; 2];
@@ -128,7 +129,7 @@ async fn forward(mut client: TcpStream, target: SocketAddr, meter: Arc<Meter>) -
             .with_interval(Duration::from_secs(15))
             .with_retries(4),
     );
-    let socket = match timeout(Duration::from_secs(14), tunnel(target)).await {
+    let socket = match timeout(Duration::from_secs(14), tunnel(target, &meter)).await {
         Ok(Ok(s)) => s,
         Ok(Err(_)) => return log::REFUSED,
         Err(_) => return log::TIMEOUT,
@@ -218,6 +219,7 @@ async fn observe(listener: UnixListener, book: Journal) {
 
 async fn serve(
     c: Config,
+    book: Journal,
     ready: std::sync::mpsc::SyncSender<bool>,
     stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
@@ -232,7 +234,6 @@ async fn serve(
     }
     sys::remove(log::EVENTS);
     let events = UnixListener::bind(sys::path(log::EVENTS))?;
-    let book: Journal = Arc::new(Mutex::new(log::Book::default()));
     let slots = Arc::new(Semaphore::new(512));
     for (socket, mac) in listeners {
         tokio::spawn(accept(socket, mac, book.clone(), slots.clone()));
@@ -273,7 +274,7 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub fn start(c: &Config) -> Result<Self> {
+    pub fn start(c: &Config, book: Journal) -> Result<Self> {
         const ERR: &str = "无法绑定透明代理入口，请检查 TCP 17941 和 18041–18071 端口。";
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (stop, end) = oneshot::channel();
@@ -287,7 +288,7 @@ impl Relay {
                     .max_blocking_threads(1)
                     .build()
                 {
-                    let _ = rt.block_on(serve(config, tx, end));
+                    let _ = rt.block_on(serve(config, book, tx, end));
                     // Join maintenance before the supervisor removes owned rules.
                     drop(rt);
                 }

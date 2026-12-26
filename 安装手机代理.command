@@ -69,14 +69,14 @@ mem=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 echo "架构 $arch，包格式 $kind，闪存可用 ${flash} KiB，内存可用 ${mem} KiB。" >&2
 if [ "$variant" = arm64 ]; then
 	# Leave room for the compressed core, the Rust program and LuCI.
-	[ "$flash" -ge 26624 ] || { echo '完整版建议至少留出 26 MiB 闪存。可先安装外置 Mihomo，再使用精简版。' >&2; exit 1; }
+	[ "$flash" -ge 40960 ] || { echo '含地理数据的完整版建议至少留出 40 MiB 闪存。可先安装外置 Mihomo，再使用精简版。' >&2; exit 1; }
 	if [ ! -x /var/run/phoneproxy/mihomo ]; then
 		[ "$ram" -ge 65536 ] && [ "$mem" -ge 98304 ] ||
 			{ echo '内存盘建议可用 64 MiB，系统可用内存建议至少 96 MiB。请释放空间或复用已安装的 Mihomo。' >&2; exit 1; }
 	fi
-	[ "$ram" -ge 24576 ] || { echo '上传完整版需要约 24 MiB 临时空间。' >&2; exit 1; }
+	[ "$ram" -ge 30720 ] || { echo '上传完整版需要约 30 MiB 临时空间。' >&2; exit 1; }
 else
-	[ "$flash" -ge 4096 ] || { echo 'Rust 精简版建议至少留出 4 MiB 闪存。' >&2; exit 1; }
+	[ "$flash" -ge 16384 ] || { echo '含地理数据的精简版建议至少留出 16 MiB 闪存。' >&2; exit 1; }
 fi
 printf '%s/%s\n' "$variant" "$kind"
 CHECK

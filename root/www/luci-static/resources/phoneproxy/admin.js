@@ -13,6 +13,7 @@ return baseclass.extend({
 			['home','grid','运行概览','查看所选设备的实际回传和最近连接。'],
 			['devices','devices','设备管理','按 Wi-Fi 地址选择设备。未选中的设备保持原有网络。'],
 			['nodes','node','节点与订阅','拉取订阅、导入配置或手动填写代理。'],
+			['routing','route','分流规则','为已选设备设置代理模式、匹配条件和出口。'],
 			['logs','pulse','连接日志','查看设备发起的请求、实际收发字节和结果。'],
 			['network','settings','网络设置','设置入站网桥、UDP、DNS 和断线保护。']
 		];
@@ -154,6 +155,7 @@ return baseclass.extend({
 			rightControls.hidden=!['home','logs'].includes(page);
 			const rows=[
 				['已选设备',cfg.macs.length+' 台'],
+				['代理模式',cfg.routing?.mode==='rule'?'规则代理':'全局代理'],
 				['代理来源',modes[cfg.mode]],
 				['使用节点',cfg.node?.name || cfg.node?.server || '未设置'],
 				['入站设备',cfg.device],
@@ -167,7 +169,7 @@ return baseclass.extend({
 				explain.replaceChildren(el('h3','', '已保存的配置'),list,selectedMenu,logs);
 			}
 			next.hidden=page!=='devices';
-			actions.hidden=!(dirty||['network','nodes','devices'].includes(page));
+			actions.hidden=!(dirty||['network','nodes','devices','routing'].includes(page));
 			footer.classList.toggle('pp-inactive',actions.hidden);
 			if(page==='devices'&&!next.parentNode)h.extra(next);
 		}
@@ -184,7 +186,8 @@ return baseclass.extend({
 			tracker.overview.hidden=key!=='home';
 			settings.hidden=key==='home'||key==='logs';
 			left.hidden=key!=='devices';
-			stack.hidden=key==='devices';
+			stack.hidden=key==='devices'||key==='routing';
+			h.policy.section.hidden=key!=='routing';
 			right.hidden=key!=='nodes';
 			advanced.hidden=key!=='network';
 			if(key==='logs')tracker.show(mac);
@@ -193,7 +196,7 @@ return baseclass.extend({
 			error.hidden=true;
 			section.scrollTop=0;sync();
 		}
-		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.3.1'});
+		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.4.0'});
 		root.append(drawer,curtain,section,dialog);
 		tree.append(css,root);
 		if('showPopover' in host)host.setAttribute('popover','manual');

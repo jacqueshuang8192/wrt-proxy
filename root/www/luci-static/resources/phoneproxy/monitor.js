@@ -17,7 +17,8 @@ function clock(t) {
 function verdict(e) {
 	return e.state === 'received' ? 'ok' : e.state === 'pending' ? 'pending' : 'problem';
 }
-const verdictText = {received:'已回传',pending:'连接中',waiting:'等待超时',failed:'连接失败',empty:'无回传'};
+const verdictText = {received:'已回传',pending:'连接中',waiting:'等待超时',failed:'连接失败',empty:'无回传',rejected:'规则拒绝'};
+const routeText = {proxy:'代理',direct:'直连',reject:'拒绝',unknown:'待确认'};
 
 return baseclass.extend({
 	create(helpers,initial,inventory,readonly) {
@@ -49,7 +50,7 @@ return baseclass.extend({
 		]);
 		styleControl(range,null);
 		const peers=el('div','pp-peers');
-		const nodeName=el('div','pp-dashboard-node');
+		const nodeName=button('','pp-link pp-dashboard-node',()=>helpers.visit('routing'));
 		const community=el('section','pp-card pp-peers-card',[
 			el('div','pp-section-head',[el('h3','','设备动态'),button('管理设备','pp-link',()=>helpers.visit('devices'))]),
 			nodeName,peers
@@ -102,8 +103,8 @@ return baseclass.extend({
 		}
 		function deviceActivity(){
 			const node=cfg.mode==='http'||cfg.mode==='socks5'?cfg.node?.server:cfg.node?.name;
-			nodeName.textContent=(node||'尚未选择节点')+' · '+cfg.device;
-			nodeName.title=nodeName.textContent;
+			nodeName.textContent=(cfg.routing?.mode==='rule'?'规则代理':'全局代理')+' · '+(node||'尚未选择节点')+' · '+cfg.device;
+			nodeName.title=nodeName.textContent+' · 查看分流规则';
 			peers.replaceChildren();
 			for(const mac of cfg.macs){
 				const device=clients.find(d=>d.mac===mac);
@@ -111,7 +112,7 @@ return baseclass.extend({
 				const amount=rows.filter(r=>r.mac===mac).reduce((sum,r)=>sum+r.download,0);
 				const glyph=el('span','pp-avatar',icon(device?.wifi?'phone':'devices'));
 				const history=last && when-last.last<120;
-				const outcome=status.state!=='running'?'已停用':history?verdictText[last.state]:
+				const outcome=status.state!=='running'?'已停用':history?(routeText[last.route]||'待确认')+' · '+verdictText[last.state]:
 					last?'近期无连接':device?.wifi?'已关联':device?.reachable?'近期可达':device?'未确认在线':'离线保留';
 				const row=button([
 					glyph,el('span','pp-peer-desc',[el('strong','',label(mac)),el('span','pp-muted',device?.ip||mac)]),
@@ -173,11 +174,13 @@ return baseclass.extend({
 		const deviceFilter=select('events-device',[['all','全部设备']],'all');
 		const stateFilter=select('events-state',[['all','全部状态'],['ok','已回传'],['problem','未回传'],['pending','连接中']],'all');
 		const protocol=select('events-protocol',[['all','全部协议'],['TCP','TCP'],['UDP','UDP']],'all');
-		for(const [s,name] of [[deviceFilter,'日志设备'],[stateFilter,'日志状态'],[protocol,'日志协议']]){
+		const routeFilter=select('events-route',[['all','全部出口'],...Object.entries(routeText)],'all');
+		for(const [s,name] of [[deviceFilter,'日志设备'],[routeFilter,'分流出口'],[stateFilter,'日志状态'],[protocol,'日志协议']]){
 			s.setAttribute('aria-label',name);
 			s.addEventListener('change',()=>{clearConfirm=false;drawTable();});
 		}
-		const filters=el('div','pp-log-filters',[deviceFilter,stateFilter,protocol]);
+		const filters=el('div','pp-log-filters',[deviceFilter,routeFilter,stateFilter,protocol]);
+		styleControl(routeFilter,null);
 		styleControl(deviceFilter,'wifi');
 		styleControl(stateFilter,null);
 		styleControl(protocol,null);
@@ -212,9 +215,9 @@ return baseclass.extend({
 		const meta=el('div','pp-log-meta');
 		const results=el('div','pp-log-list');
 		const machine=el('div','pp-rule-counts');
-		const tableHeader=el('div','pp-log-row pp-log-head',['时间','设备','目标地址','协议','发送','回传','结果'].map(t=>el('span','',t)));
+		const tableHeader=el('div','pp-log-row pp-log-head',['时间','设备','目标地址 / 命中规则','协议','发送','回传','结果'].map(t=>el('span','',t)));
 		recentPanel.append(tableHeader.cloneNode(true),recentList);
-		const note=el('p','pp-log-note','保留本次运行最近 15 分钟的 120 条记录，仅存于内存。回传表示节点返回了数据，不代表网页或登录成功。UDP 为定时采样，拦截和普通 DNS 另计。');
+		const note=el('p','pp-log-note','最近 15 分钟最多保留 120 条内存记录。出口和命中规则来自 Mihomo，MATCH 表示默认出口。已回传表示收到了下行数据，不代表网页或登录成功。UDP 为定时采样，拦截和普通 DNS 另计。');
 		logView.append(heading,filters,machine,meta,tableHeader,results,note);
 		let lastList='';
 		function drawTable() {
@@ -223,23 +226,24 @@ return baseclass.extend({
 			machine.replaceChildren(...[['tcp','TCP 命中'],['udp','UDP 转发'],['block','UDP 拦截'],['dns','DNS 接管']].map(([key,text])=>
 				el('span','',[text+' ',el('strong','',Number(counts[key]||0).toLocaleString('zh-CN'))])));
 			const shown=rows.filter(e=>(mac==='all'||mac===e.mac) &&
+				(routeFilter.value==='all'||e.route===routeFilter.value) &&
 				(stateFilter.value==='all'||verdict(e)===stateFilter.value) &&
 				(protocol.value==='all'||protocol.value===e.protocol));
 			meta.textContent='共 '+shown.length+' 条 · '+(paused?'已暂停':when?'更新于 '+clock(when):'等待新连接');
 			tableHeader.hidden=shown.length===0;
 			clear.disabled=readonly||!rows.length;
-			const key=JSON.stringify([shown,available,mac,protocol.value,stateFilter.value,status.state,clients.map(d=>[d.mac,d.name,d.ip])]);
+			const key=JSON.stringify([shown,available,mac,routeFilter.value,protocol.value,stateFilter.value,status.state,clients.map(d=>[d.mac,d.name,d.ip])]);
 			if(key===lastList)return;
 			lastList=key;
 			const fragment=document.createDocumentFragment();
 			for(const e of shown)fragment.append(entryLine(e));
 			if(!shown.length) {
-				const hasFilter=deviceFilter.value!=='all'||stateFilter.value!=='all'||protocol.value!=='all';
+				const hasFilter=routeFilter.value!=='all'||deviceFilter.value!=='all'||stateFilter.value!=='all'||protocol.value!=='all';
 				const text=status.state!=='running'?'代理停用期间不记录新连接。':
 					!available?'日志服务暂时不可用，请检查手机代理进程。':
 					hasFilter?'当前筛选条件下没有记录。':'请在已选手机上打开一个新网页，这里会显示该连接的结果。';
 				const empty=el('div','pp-log-empty',[icon('pulse'),el('p','',text)]);
-				if(hasFilter)empty.append(button('清除筛选','pp-link',()=>{protocol.value=stateFilter.value=deviceFilter.value='all';drawTable();}));
+				if(hasFilter)empty.append(button('清除筛选','pp-link',()=>{routeFilter.value=protocol.value=stateFilter.value=deviceFilter.value='all';drawTable();}));
 				fragment.append(empty);
 			}
 			results.replaceChildren(fragment);
@@ -256,7 +260,10 @@ return baseclass.extend({
 		}
 		function entryLine(e) {
 			const name=label(e.mac);
-			const address=el('span','pp-log-destination',e.target||'未取得目标');
+			const route=el('span','pp-log-route',routeText[e.route]||'待确认');
+			route.dataset.route=e.route||'unknown';
+			const address=el('span','pp-log-destination',[el('span','',e.target||'未取得目标'),
+				el('span','pp-detail',[route,e.rule?' · '+e.rule:''])]);
 			const detail=el('span','pp-log-who',[el('strong','',name),el('span','',e.source)]);
 			detail.title=e.mac;
 			const state=el('span','pp-outcome-text pp-'+verdict(e),verdictText[e.state]||'待确认');
@@ -275,28 +282,29 @@ return baseclass.extend({
 			const online=clients.filter(c=>cfg.macs.includes(c.mac)&&(c.wifi||c.reachable)).length;
 			const latest=rows.find(r=>r.state==='received');
 			const recentRows=rows.filter(r=>when-r.last<120);
-			const lastOK=recentRows.find(r=>r.state==='received');
 			const key=JSON.stringify([cfg.revision,status.state,status.protected,available,Math.floor(when/5),range.value,rows,clients.map(c=>[c.mac,c.ip,c.name,c.wifi,c.reachable])]);
 			if(boardKey!==key){
 				boardKey=key;
 				numbers.devices.textContent=String(cfg.macs.length);
 				details.devices.textContent=active?online+' 台近期在线':'代理未启用';
 				numbers.ok.textContent=String(labels.ok);
-				details.ok.textContent=latest?'最近 '+clock(latest.last):'暂无实际下行数据';
+				const from=kind=>rows.filter(row=>row.state==='received'&&row.route===kind).length;
+				details.ok.textContent=latest?'代理 '+from('proxy')+' · 直连 '+from('direct'):'暂无实际下行数据';
 				numbers.problem.textContent=String(labels.problem);
 				details.problem.textContent=labels.pending+' 条连接中';
 				numbers.down.textContent=bytes(labels.download);
 				details.down.textContent='最近 '+rows.length+' 条连接';
 				caption.textContent='按连接发起时间统计，最多保留 120 条。';
-				const issue=recentRows.filter(r=>verdict(r)==='problem').length;
+				const issue=recentRows.filter(r=>r.route==='proxy'&&verdict(r)==='problem').length;
+				const proxyOK=recentRows.some(r=>r.route==='proxy'&&r.state==='received');
 				const text=!active?(status.protected?'服务异常，断线保护正阻止设备直连。':
 					cfg.node?'服务已停用。可以先检测保存的节点，再启用代理。':'先选择设备，再添加节点或拉取订阅。')
 					:!available?'暂时无法读取设备日志，请检查服务状态。'
-					:issue && !lastOK?'近两分钟有 '+issue+' 条连接未回传。请检测出口或更换节点。'
+					:issue && !proxyOK?'近两分钟有 '+issue+' 条代理连接未回传。请检测出口或更换节点。'
 					:!recentRows.length?(online?'近两分钟没有设备连接。请在已选手机上打开一个新网页。':'尚未确认设备在线。重连后自动沿用代理，MAC 变化请到设备管理重新绑定。')
 					:'';
 				emptyState.hidden=!text;
-				emptyState.dataset.bad=String(active&&!!issue&&!lastOK||!available||!!status.error);
+				emptyState.dataset.bad=String(active&&!!issue&&!proxyOK||!available||!!status.error);
 				emptyState.replaceChildren(icon('info'),el('span','',text));
 				graph();deviceActivity();
 				recentList.replaceChildren(...rows.slice(0,5).map(entryLine));
@@ -313,6 +321,7 @@ return baseclass.extend({
 				const a=await readActivity();
 				if(id!==sequence || (paused&&!logView.hidden))return;
 				available=!!a.ok;when=a.time||0;
+				helpers.onHits(a.hits||[]);
 				rows=(a.entries||[]).filter(inScope).sort((a,b)=>b.last-a.last || b.id-a.id);
 			}catch { if(id!==sequence)return;available=false;rows=[]; }
 			render();
@@ -325,13 +334,14 @@ return baseclass.extend({
 			show(mac){
 				if(paused){paused=false;pause.textContent='暂停刷新';pause.setAttribute('aria-pressed','false');}
 				syncFilter();
-				if(mac) {deviceFilter.value=mac;protocol.value=stateFilter.value='all';}
+				if(mac) {deviceFilter.value=mac;routeFilter.value=protocol.value=stateFilter.value='all';}
 				drawTable();
 				refresh();
 			},
 			update(next,s,inv){
 				clients=inv.devices||[];
 				if(cfg.revision!==next.revision || s.state!=='running') {
+					helpers.onHits([]);
 					sequence++;rows=[];available=true;when=0;lastList='';
 					if(cfg.revision!==next.revision)probingResult=null;
 				}

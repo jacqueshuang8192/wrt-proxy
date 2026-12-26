@@ -3,6 +3,7 @@ mod activity;
 mod config;
 mod devices;
 mod engine;
+mod policy;
 mod ports;
 mod relay;
 mod rules;
@@ -20,9 +21,9 @@ struct SaveRequest {
 }
 
 fn parse_save(raw: &str, old: &Config) -> config::Result<Config> {
-    const ERR: &str = "配置不是有效的 JSON 或超过 32 KiB。";
+    const ERR: &str = "配置不是有效的 JSON 或超过 64 KiB。";
     let req: SaveRequest = serde_json::from_str(raw).map_err(|_| ERR)?;
-    if req.config.len() > 32768 {
+    if req.config.len() > 65536 {
         return Err(ERR);
     }
     serde_json::from_str::<Config>(&req.config)
@@ -63,7 +64,9 @@ fn rpc(method: &str) -> Result<Value, String> {
             subscription::expire();
             Ok(engine::status())
         }
-        "get" => Ok(json!({"config":system::load()?.public(),"status":engine::status()})),
+        "get" => Ok(
+            json!({"config":system::load()?.public(),"status":engine::status(),"geo":policy::catalog()}),
+        ),
         "save" | "disable" => {
             let _lock = system::lock("config.lock", false)?;
             let old = system::load()?;
@@ -164,7 +167,7 @@ mod tests {
     }
     #[test]
     fn request_size_and_payload_errors_do_not_echo_credentials() {
-        let raw = json!({"config":"sensitive".repeat(5000)}).to_string();
+        let raw = json!({"config":"sensitive".repeat(9000)}).to_string();
         assert!(parse_save(&raw, &Config::default()).is_err());
         let raw = json!({"config":"sensitive"}).to_string();
         assert!(parse_save(&raw, &Config::default()).is_err());

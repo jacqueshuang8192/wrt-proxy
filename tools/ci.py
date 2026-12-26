@@ -51,6 +51,9 @@ def fetch(path, url, digest):
 
 def inputs(cache):
     jobs = [(cache/'alpine.tar.gz', ALPINE, ALPINE_SHA), (cache/'mihomo.gz', CORE, build.CORE_HASH)]
+    for filename, (_, digest) in build.GEO_FILES.items():
+        url = f'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/{build.GEO_REVISION}/{filename}'
+        jobs.append((cache / filename, url, digest))
     for series, (ver, kernel_hash, fs_hash) in FIRMWARE.items():
         base = f'https://downloads.openwrt.org/releases/{ver}/targets/armsr/armv8/openwrt-{ver}-armsr-armv8-'
         for name, digest in [('generic-kernel.bin', kernel_hash), ('generic-ext4-rootfs.img.gz', fs_hash)]:
@@ -118,12 +121,17 @@ class Guest:
         checks = ''.join(f'{sha(p)}  /{p.relative_to(ROOT/"root")}\n' for p in paths)
         for relative, binary in build.BINARIES.items():
             checks += f'{sha(binary)}  /{relative}\n'
+        for name, digest in build.GEO_FILES.values():
+            checks += f'{digest}  /usr/share/phoneproxy/{name}\n'
         if full:
             checks += f'{build.CORE_HASH}  /usr/lib/phoneproxy/mihomo.gz\n'
         self.run('sha256sum -c -', checks.encode())
         initial = self.info()
         if initial['status'].get('backend') != 'rust' or initial['status'].get('version') != build.UPSTREAM:
             raise RuntimeError('Rust rpcd binary is absent or has the wrong version')
+        if (not initial['geo']['ready'] or 'CN' not in initial['geo']['geoip']
+                or 'cn' not in initial['geo']['geosite'] or initial['config']['routing']['mode'] != 'global'):
+            raise RuntimeError('Invalid bundled GeoIP/GeoSite data or initial strategy')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
         for request, expected in [
@@ -138,13 +146,16 @@ class Guest:
         if full:
             # The test interface and address are synthetic. No client traffic
             # is sent to the upstream. All guest networking is restricted.
-            cfg = dict(initial['config'], enabled=True, mode='http', protect=True,
+            cfg = dict(initial['config'], enabled=True, mode='http', protect=True, routing={'mode':'rule'},
                        macs=['02:00:00:00:01:07'], node={'server':'192.0.2.1','port':3128})
             payload = json.dumps({'config': json.dumps(cfg)})
             reply = json.loads(self.run('ubus -t 35 call phoneproxy save ' + shlex.quote(payload)))
             if not reply.get('ok') or reply['status']['state'] != 'running' or not reply['status']['protected']:
                 print(self.run('logread -e phoneproxy | tail -20').decode())
                 raise RuntimeError(f'Mihomo or the firewall failed to start: {reply.get("error")}')
+            live = json.loads(self.run('cat /var/run/phoneproxy/live/config.yaml'))
+            if live['rules'][:3] != ['GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,PhoneProxy']:
+                raise RuntimeError('Wrong mainland policy in isolated guest')
             for method in ['activity','clear']:
                 journal = json.loads(self.run('ubus call phoneproxy ' + method))
                 if not journal.get('ok') or journal.get('entries') != []:
@@ -237,7 +248,7 @@ def main():
     inputs(args.cache)
     with boot('25',args) as wrt:
         wrt.prepare(args.cache/'alpine.tar.gz')
-        settings = SimpleNamespace(output=DIST,apk=wrt.mkpkg,format='both',core=args.cache/'mihomo.gz')
+        settings = SimpleNamespace(output=DIST,apk=wrt.mkpkg,format='both',core=args.cache/'mihomo.gz',cache=args.cache)
         for full in [False,True]:
             build.build(settings,full)
         manifest = build.checksum(DIST)

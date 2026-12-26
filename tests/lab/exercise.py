@@ -41,7 +41,7 @@ def submit(data, expected=True):
 
 def apply(mode, node, *, devices=(MAC_A,), udp='block', dns='router', protect=True, **opts):
     c = dict(api('get')['config'], enabled=True, mode=mode, node=node,
-             macs=list(devices), udp=udp, dns=dns, protect=protect)
+             macs=list(devices), udp=udp, dns=dns, protect=protect, routing={"mode":"global"})
     result = submit({**c, **opts})
     assert result['status']['state'] == 'running' and result['status']['protected'] == protect
     return result['config']
@@ -128,6 +128,72 @@ def verify_reconnect():
     print('PASS  missing plugin tables, UDP route and policy rule recovered in place')
 
 
+def via_host(client, host):
+    # Test addresses remain on the mock link. Only the Host field changes.
+    return run(client, "printf 'GET / HTTP/1.1\\r\\nHost: " + host +
+               "\\r\\nConnection: close\\r\\n\\r\\n' | nc 198.51.100.2 8080 | tail -1", required=False)
+
+
+def verify_routing(node):
+    assert '223.5.5.5/32' in run(PEER, 'ip -4 addr show dev eth1')
+    assert 'via 198.51.100.2' in router('ip route get 223.5.5.5')
+    assert '192.168.50.243 www.baidu.com' in router('cat /tmp/hosts/lab-cndns')
+    geo = api('get')['geo']
+    assert geo['ready'] and 'cn' in geo['geosite'] and 'CN' in geo['geoip']
+    base = apply('mihomo', node, udp='proxy', dns='proxy', routing={'mode':'rule'})
+    assert base['routing']['cnDns'] and base['routing']['fallback']=='proxy'
+    assert [r['kind'] for r in base['routing']['items']] == ['GEOSITE','GEOIP']
+    assert via_host(A, 'www.baidu.com') == 'DIRECT'
+    assert via_host(A, 'unlisted.example') == 'SOCKS5 198.51.100.2:8080'
+    assert run(A, '/tmp/peer tcp 223.5.5.5:8080') == 'DIRECT'
+    assert run(A, '/tmp/peer udp 223.5.5.5:4243') == 'DIRECT-UDP'
+    assert run(A, '/tmp/peer udp 198.51.100.2:4242') == 'SOCKS5-UDP'
+    assert '192.168.50.243' in run(A, 'nslookup -type=A www.baidu.com 192.168.50.1')
+    def attributed():
+        journal = api('activity')
+        events = {(r['protocol'],r['route'],r['rule']) for r in journal['entries']
+                  if r['mac']==MAC_A and r['state']=='received' and r['download']>0}
+        return {('TCP','direct','GEOSITE,cn'),('TCP','direct','GEOIP,CN'),('TCP','proxy','MATCH'),
+                ('UDP','direct','GEOIP,CN'),('UDP','proxy','MATCH')} <= events and all(journal['hits'][:3])
+    eventually(attributed)
+    direct(B)
+    assert all(r['mac']==MAC_A for r in api('activity')['entries'])
+    print('PASS  GeoSite and GeoIP, system DNS for cn, direct/proxy TCP and UDP decisions')
+    route = base['routing']
+    for invalid in [{'mode':'invalid'}, {'mode':'rule','items':[{'kind':'GEOIP','value':'cn,direct','action':'proxy'}]},
+                    {'mode':'rule','items':route['items']*2}]:
+        submit({**base,'node':None,'routing':invalid},False)
+    assert api('get')['config'] == base
+    rules = [{'kind':'DOMAIN-SUFFIX','value':'baidu.com','action':'proxy'},
+             {'kind':'DOMAIN','value':'blocked.example','action':'reject'}] + route['items']
+    def change(items,mode='rule',fallback='proxy'):
+        current = api('get')['config']
+        return submit({**current,'node':None,'routing':{'mode':mode,'items':items,'fallback':fallback}})['config']
+    change(rules)
+    assert via_host(A,'www.baidu.com').startswith('SOCKS5')
+    assert via_host(A,'blocked.example') == ''
+    assert via_host(B,'blocked.example') == 'DIRECT'
+    def decisions():
+        rows = api('activity')['entries']
+        return any(r['rule']=='DOMAIN-SUFFIX,baidu.com' and r['route']=='proxy' for r in rows) and any(
+            r['rule']=='DOMAIN,blocked.example' and r['state']=='rejected' for r in rows)
+    eventually(decisions)
+    change([route['items'][0], *rules[:2], route['items'][1]])
+    assert via_host(A,'www.baidu.com')=='DIRECT'
+    change([{**rules[1],'enabled':False}],fallback='direct')
+    assert via_host(A,'blocked.example')=='DIRECT'
+    current = change(rules,mode='global')
+    assert len(current['routing']['items'])==4
+    assert run(A,'/tmp/peer tcp 223.5.5.5:8080')=='SOCKS5 223.5.5.5:8080'
+    assert via_host(A,'blocked.example').startswith('SOCKS5')
+    direct(B)
+    assert not router('test -e /var/run/phoneproxy/live/GeoSite.dat && echo unexpected || :')
+    # An older LuCI tab that lacks the new field cannot silently reset it.
+    legacy = {k:v for k,v in current.items() if k!='routing'}
+    assert submit({**legacy,'node':None})['config']['routing']==current['routing']
+    print('PASS  order, block, disable, default direct, global mode and legacy policy preservation')
+
+
 def test():
     assert router('ubus call system board | jsonfilter -e "@.board_name"') == 'linux,dummy-virt'
     assert MAC_A.lower() in run(A,'cat /sys/class/net/eth1/address')
@@ -175,6 +241,7 @@ def test():
     assert int(run(PEER, 'grep -c "CONNECT 1.1.1.1:443" /tmp/fixture.log')) > count
     print('PASS  switching target, authenticated SOCKS5 TCP/UDP and selective DNS redirect')
     node = {'name':'测试节点','type':'socks5','server':server,'port':1080}
+    verify_routing(node)
     apply('mihomo', node, udp='proxy', devices=(MAC_A,MAC_B))
     probe(A,'SOCKS5','SOCKS5-UDP')
     probe(B,'SOCKS5','SOCKS5-UDP')

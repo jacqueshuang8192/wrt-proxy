@@ -5,6 +5,7 @@
 'require phoneproxy.importer as importer';
 'require phoneproxy.monitor as monitor';
 'require phoneproxy.admin as admin';
+'require phoneproxy.routing as routing';
 
 const call = (method, params = []) => rpc.declare({ object: 'phoneproxy', method, params });
 const fetchSubscription = call('subscribe', ['url','cached','allowHttp']);
@@ -46,6 +47,10 @@ function select(id, options, value) {
 // The icons and connection graphic are local SVG. Labels and values stay in
 // the DOM, even on machines without external fonts or Internet access.
 const symbols = {
+	arrowUp:'M12 20V4m-6 6 6-6 6 6',
+	arrowDown:'M12 4v16m-6-6 6 6 6-6',
+	edit:'M4 16 16 4l4 4L8 20l-5 1 1-5Zm10-10 4 4',
+	trash:'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
 	grid:'M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z',
 	devices:'M11 17H4a2 2 0 0 1-2-2V5c0-1 1-2 2-2h14a2 2 0 0 1 2 2v2M6 21h5M9 17v4M15 10h7v11h-7zM18 18h1',
 	phone:'M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm4 17h2',
@@ -218,7 +223,7 @@ return view.extend({
 		let saved = first.config, status = first.status, busy = false;
 		let selected = new Set(saved.macs);
 		let mode = saved.mode, nodes = [], savedNode = null;
-		let shell;
+		let shell, policy;
 		const state = el('span', 'pp-state');
 		const coreState = el('span', 'pp-core');
 		const stop = button([icon('power'), '停用代理'], 'pp-stop', () => apply('disable'));
@@ -229,7 +234,7 @@ return view.extend({
 		error.hidden = true;
 		const coreNote = el('div','pp-warning');
 		const logCount=el('span','pp-log-count');
-		const tracker=monitor.create({el,button,icon,select,styleControl,notice,onChange:updateEvidence,
+		const tracker=monitor.create({el,button,icon,select,styleControl,notice,onChange:updateEvidence,onHits:hits=>policy?.updateHits(hits),
 			visit:(key,mac)=>shell.visit(key,mac)},first,inventory,readonly);
 		let eventRows=[], eventTime=0;
 		function updateEvidence(rows,time=eventTime){
@@ -246,7 +251,8 @@ return view.extend({
 				el.hidden=!live;
 				el.nextElementSibling.hidden=live;
 				if(live){
-					const label=recent?.state==='received'?'已回传':recent?.state==='pending'?'连接中':recent?'未回传':
+					const label=recent?.state==='received'?(recent.route==='direct'?'直连回传':recent.route==='proxy'?'代理回传':'已回传'):
+						recent?.state==='rejected'?'已拒绝':recent?.state==='pending'?'连接中':recent?'未回传':
 						hit?'仅命中':'未命中';
 					el.textContent=label;
 					el.dataset.state=recent?.state==='received'?'ok':recent&&recent.state!=='pending'?'bad':'idle';
@@ -762,6 +768,15 @@ return view.extend({
 			el('div','pp-network',[field('入站设备',iface),el('div','',[field('UDP 处理',udp),udpHint]),
 				el('div','',[field('DNS 处理',dns),dnsHint])]),protection]);
 		stack.append(advanced);
+		policy=routing.create({
+			el,icon,button,describe,input,field,select,makeToggle,styleControl,readonly,root,notice,
+			visit:key=>shell.visit(key),changed:updateTransport,dns:()=>dns.value,udp:()=>udp.value,
+			selected:()=>[...selected].map(mac=>{
+				const d=inventory.devices?.find(row=>row.mac===mac);
+				return d?.name || d?.ip || mac;
+			})
+		},first.geo,saved.routing);
+		settings.append(policy.section);
 		const brief = el('div','pp-brief');
 		const enable = button('保存并启用','pp-primary',() => apply('enable'));
 		const draft = button([icon('save'),'仅保存'],'pp-secondary',() => apply('draft'));
@@ -778,19 +793,20 @@ return view.extend({
 				user.value !== (saved.node?.username || '') ||
 				tls.box.checked !== !!saved.node?.tls || password.value !== '' ||
 				(!clear.label.hidden && clear.box.checked) || !!url.value);
-			return !sameMACs() || mode !== saved.mode || !!mac.value ||
+			return policy.dirty() || !sameMACs() || mode !== saved.mode || !!mac.value ||
 				(mode === 'mihomo' && !!raw.value) || (subMode() && (!!preview || !!subscriptionURL.value)) || manualChanged ||
 				udp.value !== saved.udp || dns.value !== saved.dns || iface.value !== defaultDevice() ||
 				protect.box.checked !== !!saved.protect;
 		}
 		function updateDraft() {
 			const dirty = isDirty();
+			policy.sync();
 			shell?.sync(dirty);
 			pending.hidden = reset.hidden = !dirty;
 			reset.disabled = busy || readonly;
 			const selectedMode = subMode() ? selectedSubscription()?.name || saved.subscription && saved.node?.name || '订阅' : mode === 'mihomo' && nodes.length && pick.value && nodes[Number(pick.value)]
 				? nodes[Number(pick.value)].name : modeLabel[mode];
-			brief.textContent = selected.size ? '已选 ' + selected.size + ' 台 · ' + selectedMode : '请选择需要代理的设备';
+			brief.textContent = selected.size ? '已选 ' + selected.size + ' 台 · ' + (policy.value().mode==='rule'?'规则代理':'全局代理')+' · '+selectedMode : '请选择需要代理的设备';
 			stack.classList.toggle('pp-saved-node',!!savedNode && editor.hidden && mode === 'mihomo');
 		}
 		settings.addEventListener('input', e => {
@@ -812,7 +828,7 @@ return view.extend({
 				: udp.value === 'direct' ? '包括 QUIC 在内的公网 UDP 会直接出网。'
 				: (noUDP ? '当前代理不支持 UDP。' : '') + '支持回退的应用会改用 TCP。部分游戏和通话可能不可用。';
 			dnsHint.textContent = dns.value === 'proxy'
-				? '经节点访问 Cloudflare DoH。节点域名及 .lan 等本地名称使用系统解析。'
+				? (policy.localDns()?'大陆域名使用系统 DNS，其余经节点访问 Cloudflare DoH。':'经节点访问 Cloudflare DoH。')+'节点域名及 .lan 等本地名称使用系统解析。'
 				: '保留 53 端口的原有路径，域名查询可能直连。';
 			updateDraft();
 		}
@@ -844,7 +860,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.3.1')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.4.0')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);
 			repairNote.hidden=!s.lastRepair;
@@ -883,6 +899,7 @@ return view.extend({
 			clear.box.checked = false;
 			requestedUDP = udp.value = saved.udp;
 			dns.value = saved.dns;
+			policy.reset(saved.routing);
 			protect.box.checked = !!saved.protect;
 			syncInterfaces(defaultDevice());
 			mode = saved.mode;
@@ -901,7 +918,7 @@ return view.extend({
 				shell.visit('devices');
 				throw new Error('请先勾选一台设备或手动添加 MAC。');
 			}
-			const next = { enabled, revision: saved.revision, mode, macs: [...selected],
+			const next = { enabled, revision: saved.revision, mode, macs: [...selected],routing:policy.value(),
 				device: iface.value, udp: udp.value, dns: dns.value, protect: protect.box.checked };
 			if (mac.value.trim()) {
 				shell.visit('devices');manualDevice.open = true;
@@ -988,7 +1005,7 @@ return view.extend({
 			[user,'user'],[password,'lock'],[url,'link'],[filterNodes,'search'],[pick,'node'],
 			[iface,'lan'],[udp,null],[dns,null]
 		]) styleControl(control, glyph);
-		shell=admin.create({root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,
+		shell=admin.create({root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,
 			coreNote,footer,actions,error,el,button,describe,icon,readonly,
 			saved:()=>saved,status:()=>status,busy:()=>busy,enable:()=>apply('enable'),
 			extra:n=>actions.querySelector('.pp-controls').prepend(n),clients:()=>[...(inventory.devices||[]),...[...selected].filter(mac=>!inventory.devices?.some(d=>d.mac===mac)).map(mac=>({mac}))],

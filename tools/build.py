@@ -19,6 +19,11 @@ UPSTREAM = re.search(r'^PKG_VERSION:=(.+)$', MAKEFILE, re.M)[1].strip()
 REVISION = re.search(r'^PKG_RELEASE:=(\d+)$', MAKEFILE, re.M)[1]
 VERSION = f'{UPSTREAM}-r{REVISION}'
 CORE_VERSION = '1.19.36'
+GEO_REVISION = re.search(r'^GEO_REVISION:=([a-f0-9]{40})$', MAKEFILE, re.M)[1]
+GEO_FILES = {
+    'country.mmdb': ('Country.mmdb', re.search(r'^GEOIP_HASH:=([a-f0-9]{64})$', MAKEFILE, re.M)[1]),
+    'geosite.dat': ('GeoSite.dat', re.search(r'^GEOSITE_HASH:=([a-f0-9]{64})$', MAKEFILE, re.M)[1]),
+}
 DEPENDS = 'luci-base firewall4 rpcd'
 NATIVE = 'aarch64-unknown-linux-musl'
 WASM = 'wasm32-unknown-unknown'
@@ -130,6 +135,12 @@ def build(opts, full):
             shutil.copyfile(source, dest_file)
         (stage/'usr/share/phoneproxy').mkdir(exist_ok=True, parents=True)
         shutil.copyfile(BASE/'LICENSE',stage/'usr/share/phoneproxy/LICENSE')
+        shutil.copyfile(BASE/'packaging/GEO-NOTICE',stage/'usr/share/phoneproxy/GEO-NOTICE')
+        for filename, (name, digest) in GEO_FILES.items():
+            source = opts.cache / filename
+            if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                raise SystemExit(f'Missing or invalid {filename}. Run tools/ci.py to verify the database cache.')
+            shutil.copyfile(source, stage/'usr/share/phoneproxy'/name)
         for f in stage.rglob('*'):
             if f.is_symlink():
                 raise ValueError(f'Unexpected package symlink: {f}')
@@ -166,6 +177,7 @@ def checksum(output, full=True, fmt='both'):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cache',type=Path,default=BASE/'.work/cache',help='Directory of verified GeoIP and GeoSite data')
     parser.add_argument('--core',type=Path,help='Also build ARM64 packages with the exact upstream release .gz')
     parser.add_argument('--format',choices=['ipk','apk','both'],default='both')
     parser.add_argument('--output',type=Path,default=BASE/'dist')

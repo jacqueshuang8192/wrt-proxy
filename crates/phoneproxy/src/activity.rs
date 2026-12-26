@@ -1,14 +1,15 @@
 //! Short-lived connection metadata, kept only in the worker's memory.
 //! Never store data packets, credentials, HTTP paths or query strings.
+use crate::policy::{Action, Decision, Routing};
 use crate::{config::Config, system as sys};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr},
     os::unix::net::UnixStream,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +37,7 @@ pub fn now() -> u64 {
 
 #[derive(Default)]
 pub struct Meter {
+    pub port: AtomicU16,
     pub tx: AtomicU64,
     pub rx: AtomicU64,
     pub stage: AtomicU8,
@@ -60,7 +62,7 @@ impl Meter {
     pub fn status(&self, t: u64) -> (&'static str, &'static str) {
         // A SOCKS handshake or a matching firewall counter never proves return traffic.
         if self.rx.load(Relaxed) > 0 {
-            return ("received", "已收到代理下行数据");
+            return ("received", "已收到下行数据");
         }
         match self.stage.load(Relaxed) {
             CLOSED => ("empty", "连接已结束，未收到回传"),
@@ -87,15 +89,23 @@ struct Entry {
     source: IpAddr,
     target: String,
     meter: Arc<Meter>,
+    decision: Option<Decision>,
 }
 #[derive(Default)]
 pub struct Book {
+    policy: Routing,
     items: VecDeque<Entry>,
     next: u64,
     cleared_udp: Vec<String>,
 }
 
 impl Book {
+    pub fn journal(c: &Config) -> Journal {
+        Arc::new(Mutex::new(Self {
+            policy: c.routing.clone().unwrap_or_default(),
+            ..Default::default()
+        }))
+    }
     fn add(&mut self, mac: &str, src: IpAddr, target: String, flow: String) -> Arc<Meter> {
         self.next = self.next.wrapping_add(1);
         let meter = Arc::new(Meter::default());
@@ -107,6 +117,11 @@ impl Book {
             source: src,
             target,
             meter: meter.clone(),
+            decision: if self.policy.active() {
+                None
+            } else {
+                self.policy.decision("Match", "", "PhoneProxy")
+            },
         });
         self.items.truncate(COUNT);
         meter
@@ -141,28 +156,37 @@ impl Book {
             .items
             .iter()
             .map(|e| {
-                let (state, detail) = e.meter.status(t);
+                let action = e.decision.as_ref().map(|d| d.action);
+                let (state, detail) = if action == Some(Action::Reject) {
+                    ("rejected", "分流规则拒绝了该连接")
+                } else {
+                    e.meter.status(t)
+                };
                 json!({"id":e.id,"time":e.stamp,"last":e.meter.last.load(Relaxed).max(e.stamp),
             "mac":e.mac,"source":e.source.to_string(),"target":e.target,
             "protocol":if e.flow.is_empty(){"TCP"}else{"UDP"},
+            "route":action.map(Action::name).unwrap_or("unknown"),
+            "rule":e.decision.as_ref().map(|d|&d.label),
             "upload":e.meter.tx.load(Relaxed),"download":e.meter.rx.load(Relaxed),
             "state":state,"detail":detail})
             })
             .collect();
-        json!({"ok":true,"time":t,"entries":entries,"limit":COUNT,"seconds":TTL})
+        json!({"ok":true,"time":t,"entries":entries,"limit":COUNT,"seconds":TTL,
+            "ruleMode":self.policy.active()})
     }
     fn udp(&mut self, rows: &[Value], ips: &HashMap<IpAddr, String>, selected: &[String]) {
         self.cleared_udp
             .retain(|id| rows.iter().any(|r| r["id"] == *id));
         for row in rows.iter().take(512) {
             let meta = &row["metadata"];
-            if meta["network"] != "udp"
-                || !row["chains"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == "PhoneProxy"))
-            {
+            if meta["network"] != "udp" || meta["type"] != "TProxy" {
                 continue;
             }
+            let decision = self.policy.decision(
+                row["rule"].as_str().unwrap_or_default(),
+                row["rulePayload"].as_str().unwrap_or_default(),
+                row["chains"][0].as_str().unwrap_or_default(),
+            );
             let Some(src) = meta["sourceIP"]
                 .as_str()
                 .and_then(|s| s.parse::<IpAddr>().ok())
@@ -209,18 +233,59 @@ impl Book {
             let meter = if let Some(entry) = self.items.iter().find(|e| e.flow == id) {
                 entry.meter.clone()
             } else {
-                self.add(
+                let meter = self.add(
                     mac,
                     src,
                     SocketAddr::new(ip, port).to_string(),
                     id.to_owned(),
-                )
+                );
+                if let Some(e) = self.items.front_mut() {
+                    e.decision = decision;
+                }
+                meter
             };
             let up = row["upload"].as_u64().unwrap_or_default();
             let down = row["download"].as_u64().unwrap_or_default();
             meter.update(true, up.saturating_sub(meter.tx.load(Relaxed)));
             meter.update(false, down.saturating_sub(meter.rx.load(Relaxed)));
             meter.stage.store(CONNECTED, Relaxed);
+        }
+    }
+}
+
+// Read private stdout continuously so short-lived TCP flows are included.
+// Keep only normalized rule names and actions, matched by local SOCKS port.
+pub fn observe_decisions(stdout: impl Read, book: Journal, policy: Routing) {
+    let mut input = BufReader::new(stdout);
+    let mut buf = Vec::with_capacity(512);
+    let mut skip = false;
+    loop {
+        buf.clear();
+        match input.by_ref().take(4096).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            _ => {}
+        }
+        if buf.last() != Some(&b'\n') {
+            skip = true;
+            continue;
+        }
+        if skip {
+            skip = false;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let Some((port, decision)) = policy.tcp_decision(line) else {
+            continue;
+        };
+        let Ok(mut b) = book.lock() else { break };
+        if let Some(row) = b
+            .items
+            .iter_mut()
+            .find(|e| e.flow.is_empty() && e.meter.port.load(Relaxed) == port)
+        {
+            row.decision = Some(decision);
         }
     }
 }
@@ -279,9 +344,21 @@ pub fn read(clear: bool) -> Value {
         s.take(96 * 1024).read_to_end(&mut raw).ok()?;
         serde_json::from_slice(&raw).ok()
     };
-    get().unwrap_or_else(
-        || json!({"ok":false,"entries":[],"error":"日志服务尚未就绪，启用代理后再试。"}),
-    )
+    let Some(mut report) = get() else {
+        return json!({"ok":false,"entries":[],"error":"日志服务尚未就绪，启用代理后再试。"});
+    };
+    if report["ruleMode"] == true {
+        if let Some((200, data)) = control(CONTROL, "/rules", 1) {
+            if let Some(rows) = data["rules"].as_array() {
+                report["hits"] = json!(rows
+                    .iter()
+                    .take(crate::policy::MAX_RULES + 1)
+                    .map(|r| r["extra"]["hitCount"].as_u64())
+                    .collect::<Vec<_>>());
+            }
+        }
+    }
+    report
 }
 
 // Only fixed endpoints are probed. Neither the current subscription nor
@@ -338,7 +415,11 @@ fn temporary(c: &Config) -> crate::config::Result<Value> {
     }
     let dir = sys::path("probe");
     sys::private_dir(&dir)?;
-    let mut cfg = c.mihomo()?;
+    let mut test_config = c.clone();
+    // The exit test must traverse the chosen node even if the user's
+    // ordinary rules would select DIRECT or REJECT for this hostname.
+    test_config.routing = None;
+    let mut cfg = test_config.mihomo()?;
     let map = cfg.as_object_mut().ok_or("检测配置无效。")?;
     for key in ["tproxy-port", "redir-port", "dns"] {
         map.remove(key);
@@ -373,7 +454,11 @@ pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
     let _lock = sys::lock("probe.lock", false)?;
     let request: Value = serde_json::from_str(raw).map_err(|_| "检测参数错误。")?;
     let candidate = request["token"].as_str().is_some_and(|s| !s.is_empty());
-    if !candidate && c.enabled && sys::text("state") == "running" {
+    if !candidate
+        && c.enabled
+        && !c.routing.as_ref().is_some_and(|p| p.active())
+        && sys::text("state") == "running"
+    {
         return Ok(measure(c, crate::rules::SOCKS, CONTROL));
     }
     let _guard = sys::lock("config.lock", false)?;

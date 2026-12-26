@@ -107,8 +107,8 @@ func serve(c net.Conn, port int) {
 	reply(c, r, "SOCKS5 "+host)
 }
 
-func udpServer(port int) {
-	c, e := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+func udpServer(host string, port int) {
+	c, e := net.ListenPacket("udp", fmt.Sprintf("%s:%d", host, port))
 	if e != nil {
 		panic(e)
 	}
@@ -139,6 +139,12 @@ func udpServer(port int) {
 }
 
 func main() {
+	// Bind the reply source explicitly when the test peer has a second
+	// address. The extra address only exists inside the offline VM segment.
+	if len(os.Args) == 2 && os.Args[1] == "echo-cn" {
+		udpServer("223.5.5.5", 4243)
+		return
+	}
 	if len(os.Args) > 2 {
 		target := os.Args[2]
 		if os.Args[1] == "udp" {
@@ -170,7 +176,7 @@ func main() {
 		return
 	}
 	for _, port := range []int{1082, 4242, 443} {
-		go udpServer(port)
+		go udpServer("", port)
 	}
 	for _, port := range []int{8080, 1080, 1081, 3128, 3129} {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))

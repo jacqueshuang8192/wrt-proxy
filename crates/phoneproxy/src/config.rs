@@ -40,6 +40,8 @@ pub struct Config {
     #[serde(default)]
     pub protect: bool,
     pub revision: u64,
+    #[serde(default)]
+    pub routing: Option<crate::policy::Routing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Value>,
     #[serde(default, rename = "keepPassword", skip_serializing)]
@@ -61,6 +63,7 @@ impl Default for Config {
             dns: Dns::Router,
             protect: false,
             revision: 0,
+            routing: Some(crate::policy::Routing::default()),
             node: None,
             keep_password: false,
             subscription: None,
@@ -178,6 +181,7 @@ pub(crate) fn clean_node(mode: Mode, udp: Udp, mut v: Value) -> Result<Value> {
 impl Config {
     /// Always revalidate persisted values before writing any nft expression.
     pub fn validate(mut self) -> Result<Self> {
+        self.routing.get_or_insert_default().validate()?;
         if !valid_device(&self.device) {
             return Err("请选择手机接入的 LAN 设备，例如 br-lan。");
         }
@@ -212,6 +216,10 @@ impl Config {
             return Err("设置已更新，请刷新页面后再保存。");
         }
         self.revision = self.revision.checked_add(1).ok_or("配置版本号无效。")?;
+        // Old browser tabs don't submit this field. Keep the saved policy.
+        if self.routing.is_none() {
+            self.routing.clone_from(&old.routing);
+        }
         crate::subscription::resolve(&mut self, old)?;
         if self.node.is_none() && self.mode == old.mode {
             self.node.clone_from(&old.node);
@@ -275,7 +283,7 @@ impl Config {
             "external-controller-unix":crate::activity::CONTROL,
             "listeners":[{"name":"phoneproxy-local","type":"socks","listen":"127.0.0.1","port":crate::rules::SOCKS,"udp":false}],"allow-lan":true,"bind-address":"*","log-level":"error",
             "find-process-mode":"off","ipv6":true,"mode":"rule","profile":{"store-selected":false},
-            "proxies":[out],"rules":["MATCH,PhoneProxy","MATCH,REJECT"]
+            "proxies":[out]
         });
         if self.udp == Udp::Proxy {
             v["tproxy-port"] = json!(17942);
@@ -288,6 +296,7 @@ impl Config {
                 "nameserver-policy":{"+.lan":"system","+.home.arpa":"system","+.local":"system"}
             });
         }
+        self.routing.clone().unwrap_or_default().configure(&mut v);
         Ok(v)
     }
 }

@@ -17,16 +17,25 @@ A、B 通过各自的 eth1 连接网关的 br-lan，默认路由指向网关。�
 
 1. 执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/peer tests/lab/peer.go`，将二进制文件放到 A、B 和测试服务的 `/tmp/peer`，授予执行权限。
 2. 仅在测试服务中运行 `/tmp/peer >/tmp/fixture.log 2>&1 &`。程序提供 HTTP、SOCKS5 和 UDP 的本地协议应答，不会将请求转发至外部主机。
-3. 在测试网关上将 `wifi.uc` 放入 `/tmp`。准备本地 DNS 记录、启动模拟关联并标记该虚拟机为可重置环境。
+3. 仅在完全隔离的测试服务虚拟机上为 eth1 添加用于 GeoIP 验证的地址。该地址必须由模拟服务直接应答，实验网络没有公网出口。
 
 ```sh
+ip addr add 223.5.5.5/32 dev eth1
+/tmp/peer echo-cn >/tmp/echo.log 2>&1 &
+```
+
+4. 在测试网关上将 `wifi.uc` 放入 `/tmp`。准备本地 DNS 记录、启动模拟关联并标记该虚拟机为可重置环境。
+
+```sh
+ip route add 223.5.5.5/32 via 198.51.100.2 dev eth1
+echo "192.168.50.243 www.baidu.com" >/tmp/hosts/lab-cndns
 echo "192.168.50.103 phone-a.lan" >/tmp/hosts/lab-probe
 kill -HUP $(pidof dnsmasq)
 ucode /tmp/wifi.uc >/tmp/wifi.log 2>&1 &
 touch /tmp/phoneproxy-disposable-lab
 ```
 
-4. 准备一个可执行 SSH 包装脚本。它按环境变量 `VM_PORT` 选择本机回环端口，传递命令和标准输入。预先用专用测试密钥建立连接并核对主机指纹。示例使用系统 SSH 配置。
+5. 准备一个可执行 SSH 包装脚本。它按环境变量 `VM_PORT` 选择本机回环端口，传递命令和标准输入。预先用专用测试密钥建立连接并核对主机指纹。示例使用系统 SSH 配置。
 
 ```sh
 #!/bin/sh
@@ -35,7 +44,7 @@ exec ssh -o BatchMode=yes -p "$VM_PORT" root@127.0.0.1 "$@"
 
 执行 `python3 tests/lab/exercise.py /path/to/lab-ssh`。不要给 Python 加 `-O`。脚本依赖断言，运行前会检查虚拟机型号、客户端 MAC、服务端地址和专用标记。
 
-## 覆盖的十一组场景
+## 覆盖的十三组场景
 
 1. 双栈直连基线、两台终端和无线关联。
 2. HTTP CONNECT 认证、密码脱敏和保留原密码。
@@ -48,3 +57,5 @@ exec ssh -o BatchMode=yes -p "$VM_PORT" root@127.0.0.1 "$@"
 9. 内核退出，仅目标终端被保护规则拦截，procd 恢复后继续代理。
 10. UDP 显式直连、路由表 163 冲突和配置回滚。
 11. 停用后释放规则、策略路由和端口，核对网络、DHCP 和防火墙文件摘要。
+12. 大陆域名和 IP 分类、系统 DNS、非大陆代理、日志出口与 TCP / UDP 实际回传。
+13. 有序规则、拒绝、停用、默认直连、全局模式和旧版提交保留分流设置。
