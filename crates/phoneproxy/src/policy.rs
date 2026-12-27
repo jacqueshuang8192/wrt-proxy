@@ -204,7 +204,7 @@ impl Routing {
                 .enabled()
                 .any(|r| r.kind == "GEOSITE" && r.value == "cn" && r.action == Action::Direct)
     }
-    pub fn configure(&self, v: &mut Value) {
+    pub fn compile_rules(&self, proxy: &str) -> Vec<String> {
         let mut rules: Vec<_> = self.enabled().map(Item::compile).collect();
         // Use a pinned outbound for global mode. Mihomo's own GLOBAL group
         // can default to DIRECT, which would silently defeat the selection.
@@ -217,7 +217,15 @@ impl Routing {
         if fallback == Action::Proxy {
             rules.push("MATCH,REJECT".to_owned());
         }
-        v["rules"] = json!(rules);
+        if proxy != "PhoneProxy" {
+            for rule in &mut rules {
+                *rule = rule.replace(",PhoneProxy", &format!(",{proxy}"));
+            }
+        }
+        rules
+    }
+    pub fn configure(&self, v: &mut Value) {
+        v["rules"] = json!(self.compile_rules("PhoneProxy"));
         if !self.active() {
             return;
         }
@@ -271,6 +279,11 @@ pub struct Decision {
 
 impl Routing {
     pub fn decision(&self, rule: &str, value: &str, target: &str) -> Option<Decision> {
+        let target = if target.starts_with("PP_") || target.starts_with("PhoneProxy[PP_") {
+            "PhoneProxy"
+        } else {
+            target
+        };
         let fallback = if self.active() {
             self.fallback
         } else {

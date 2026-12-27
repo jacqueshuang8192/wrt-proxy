@@ -156,6 +156,19 @@ class Guest:
             live = json.loads(self.run('cat /var/run/phoneproxy/live/config.yaml'))
             if live['rules'][:3] != ['GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,PhoneProxy']:
                 raise RuntimeError('Wrong mainland policy in isolated guest')
+            for target, expected in [('www.baidu.com','GEOSITE,cn'), ('223.5.5.5','GEOIP,CN')]:
+                query = json.dumps(dict(target=target,port=443,network='TCP'))
+                preview = json.loads(self.run('ubus -t 30 call phoneproxy match ' + shlex.quote(query)))
+                if preview.get('action') != 'direct' or preview.get('rule') != expected:
+                    raise RuntimeError('Local rule preview disagrees with the bundled policy')
+            # A change of outbound with the same LAN topology must not stop the worker.
+            pid = self.run('cat /var/run/phoneproxy/pid')
+            cfg['revision'] = reply['config']['revision']
+            cfg['routing'] = {'mode':'global'}
+            payload = json.dumps({'config':json.dumps(cfg)})
+            changed = json.loads(self.run('ubus -t 35 call phoneproxy save ' + shlex.quote(payload)))
+            if changed.get('applied') != 'hot' or pid != self.run('cat /var/run/phoneproxy/pid'):
+                raise RuntimeError('Hot reload failed or unexpectedly changed the core PID')
             for method in ['activity','clear']:
                 journal = json.loads(self.run('ubus call phoneproxy ' + method))
                 if not journal.get('ok') or journal.get('entries') != []:

@@ -16,6 +16,14 @@ const LOCAL: &str = r#"
 
 pub fn ports(c: &Config) -> Vec<u16> {
     let mut p = vec![SOCKS];
+    for i in 0..c.macs.len() {
+        if crate::egress::overrides(c, i) {
+            p.push(crate::egress::socks(c, i));
+            if c.udp == Udp::Proxy {
+                p.push(crate::egress::udp(c, i));
+            }
+        }
+    }
     if c.udp == Udp::Proxy {
         p.push(17942);
     }
@@ -95,7 +103,8 @@ pub fn traffic(c: &Config, only_guard: bool) -> String {
             "    chain proxy_udp {{\n        udp dport 53 return\n{LOCAL}\n"
         ));
         for (i, m) in c.macs.iter().enumerate() {
-            s.push_str(&format!("        ether saddr {m} meta l4proto udp counter tproxy to :17942 meta mark set meta mark | 0x40000000 accept comment \"pp_udp_{i}\"\n"));
+            let port = crate::egress::udp(c, i);
+            s.push_str(&format!("        ether saddr {m} meta l4proto udp counter tproxy to :{port} meta mark set meta mark | 0x40000000 accept comment \"pp_udp_{i}\"\n"));
         }
         s.push_str(&format!("    }}\n    chain pp_mark {{\n        type filter hook prerouting priority -145; policy accept;\n        {who} meta l4proto udp jump proxy_udp\n    }}\n"));
     }

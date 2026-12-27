@@ -15,9 +15,9 @@ function clock(t) {
 	return new Date(t*1000).toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'});
 }
 function verdict(e) {
-	return e.state === 'received' ? 'ok' : e.state === 'pending' ? 'pending' : 'problem';
+	return e.state==='idle'?'idle':e.state==='rejected'?'rejected':e.state === 'received' ? 'ok' : e.state === 'pending' ? 'pending' : 'problem';
 }
-const verdictText = {received:'已回传',pending:'连接中',waiting:'等待超时',failed:'连接失败',empty:'无回传',rejected:'规则拒绝'};
+const verdictText = {idle:'空连接',received:'已回传',pending:'连接中',waiting:'等待超时',failed:'连接失败',empty:'无回传',rejected:'规则拒绝'};
 const routeText = {proxy:'代理',direct:'直连',reject:'拒绝',unknown:'待确认'};
 
 return baseclass.extend({
@@ -33,7 +33,7 @@ return baseclass.extend({
 		const inScope = row => cfg.macs.includes(row.mac);
 		const cards=el('div','pp-cards');
 		const numbers={},details={};
-		for(const [id,text,glyph] of [['devices','代理设备','devices'],['ok','已回传','circleCheck'],['problem','未回传','alert'],['down','下行数据','download']]) {
+		for(const [id,text,glyph] of [['devices','代理设备','devices'],['ok','已回传','circleCheck'],['problem','异常连接','alert'],['down','下行数据','download']]) {
 			numbers[id]=el('strong','pp-metric','—');
 			details[id]=el('div','pp-card-hint');
 			cards.append(el('article','pp-card pp-statistic',[
@@ -72,7 +72,7 @@ return baseclass.extend({
 			const data=Array.from({length:n},()=>({ok:0,pending:0,problem:0}));
 			for(const entry of rows){
 				const idx=Math.floor((entry.time-from)/step);
-				if(data[idx])data[idx][verdict(entry)]++;
+				if(data[idx]&&Object.hasOwn(data[idx],verdict(entry)))data[idx][verdict(entry)]++;
 			}
 			const high=Math.max(1,...data.map(d=>d.ok+d.pending+d.problem));
 			const max=high<4?4:Math.ceil(high/4)*4;
@@ -93,7 +93,7 @@ return baseclass.extend({
 				plot.append(group);
 			}
 			const labels=el('div','pp-graph-key');
-			for(const [key,text] of [['ok','已回传'],['pending','连接中'],['problem','未回传']]){
+			for(const [key,text] of [['ok','已回传'],['pending','连接中'],['problem','异常连接']]){
 				labels.append(el('span','',[el('i','pp-seg-'+key),text]));
 			}
 			chart.replaceChildren(el('div','pp-graph-area',[y,plot]),labels);
@@ -102,7 +102,7 @@ return baseclass.extend({
 			}
 		}
 		function deviceActivity(){
-			const node=cfg.mode==='http'||cfg.mode==='socks5'?cfg.node?.server:cfg.node?.name;
+			const node=status.group?.current || (cfg.mode==='http'||cfg.mode==='socks5'?cfg.node?.server:cfg.node?.name);
 			nodeName.textContent=(cfg.routing?.mode==='rule'?'规则代理':'全局代理')+' · '+(node||'尚未选择节点')+' · '+cfg.device;
 			nodeName.title=nodeName.textContent+' · 查看分流规则';
 			peers.replaceChildren();
@@ -142,7 +142,7 @@ return baseclass.extend({
 			} catch { probingResult={error:'未能完成检测，请检查服务和管理连接。'}; }
 			finally { probing=false;renderTest(); }
 		}
-		run.title='直连和已保存节点分别发起 HTTPS 请求，不改变设备分流状态';
+		run.title='通过主节点与直连分别测试，实际出口请看连接日志';
 		function renderTest() {
 			run.disabled=readonly || probing || !status.core || !cfg.node;
 			run.setAttribute('aria-busy',String(probing));
@@ -167,12 +167,12 @@ return baseclass.extend({
 			result.dataset.kind=probing?'pending':r?.error || r?.outcome==='failed'?'bad':r?.outcome==='same'?'same':'ok';
 			result.replaceChildren(el('div','',[el('strong','',heading+' · '+subject),
 				el('p','',extra.length ? extra.join(' · ') : '请求 Cloudflare，必要时使用 Google 的 204 检测地址。'),
-				el('p','pp-muted','这是路由器发起的独立测试。手机连接结果请看「连接日志」。')]),close);
+				el('p','pp-muted','这是主节点的独立测试。设备实际使用的节点请看「连接日志」。')]),close);
 		}
 
 		const logView=el('section','pp-activity');
 		const deviceFilter=select('events-device',[['all','全部设备']],'all');
-		const stateFilter=select('events-state',[['all','全部状态'],['ok','已回传'],['problem','未回传'],['pending','连接中']],'all');
+		const stateFilter=select('events-state',[['all','全部状态'],['ok','已回传'],['problem','异常连接'],['pending','连接中'],['idle','空连接'],['rejected','规则拒绝']],'all');
 		const protocol=select('events-protocol',[['all','全部协议'],['TCP','TCP'],['UDP','UDP']],'all');
 		const routeFilter=select('events-route',[['all','全部出口'],...Object.entries(routeText)],'all');
 		for(const [s,name] of [[deviceFilter,'日志设备'],[routeFilter,'分流出口'],[stateFilter,'日志状态'],[protocol,'日志协议']]){
@@ -217,7 +217,7 @@ return baseclass.extend({
 		const machine=el('div','pp-rule-counts');
 		const tableHeader=el('div','pp-log-row pp-log-head',['时间','设备','目标地址 / 命中规则','协议','发送','回传','结果'].map(t=>el('span','',t)));
 		recentPanel.append(tableHeader.cloneNode(true),recentList);
-		const note=el('p','pp-log-note','最近 15 分钟最多保留 120 条内存记录。出口和命中规则来自 Mihomo，MATCH 表示默认出口。已回传表示收到了下行数据，不代表网页或登录成功。UDP 为定时采样，拦截和普通 DNS 另计。');
+		const note=el('p','pp-log-note','最近 15 分钟最多保留 120 条内存记录。未发送数据即关闭的空连接、规则拒绝单独记录，不计入异常。出口和命中规则来自 Mihomo，MATCH 表示默认出口。已回传表示收到了下行数据，不代表网页或登录成功。UDP 为定时采样，拦截和普通 DNS 另计。');
 		logView.append(heading,filters,machine,meta,tableHeader,results,note);
 		let lastList='';
 		function drawTable() {
@@ -264,8 +264,9 @@ return baseclass.extend({
 			route.dataset.route=e.route||'unknown';
 			const address=el('span','pp-log-destination',[el('span','',e.target||'未取得目标'),
 				el('span','pp-detail',[route,e.rule?' · '+e.rule:''])]);
-			const detail=el('span','pp-log-who',[el('strong','',name),el('span','',e.source)]);
+			const detail=el('span','pp-log-who',[el('strong','',name),el('span','',name===e.source?e.mac:e.source)]);
 			detail.title=e.mac;
+			if(e.route==='proxy'&&e.node)address.append(el('span','pp-detail pp-used-node',e.node));
 			const state=el('span','pp-outcome-text pp-'+verdict(e),verdictText[e.state]||'待确认');
 			const verdictCell=el('span','pp-log-verdict',[state]);
 			if(verdict(e)!=='ok')verdictCell.append(el('span','pp-detail',e.detail));
@@ -278,11 +279,11 @@ return baseclass.extend({
 		}
 		function render(){
 			const active=status.state==='running';
-			const labels=rows.reduce((a,row)=>{a[verdict(row)]++;a.download+=row.download;return a;},{ok:0,pending:0,problem:0,download:0});
+			const labels=rows.reduce((a,row)=>{a[verdict(row)]++;a.download+=row.download;return a;},{ok:0,pending:0,problem:0,idle:0,rejected:0,download:0});
 			const online=clients.filter(c=>cfg.macs.includes(c.mac)&&(c.wifi||c.reachable)).length;
 			const latest=rows.find(r=>r.state==='received');
 			const recentRows=rows.filter(r=>when-r.last<120);
-			const key=JSON.stringify([cfg.revision,status.state,status.protected,available,Math.floor(when/5),range.value,rows,clients.map(c=>[c.mac,c.ip,c.name,c.wifi,c.reachable])]);
+			const key=JSON.stringify([cfg.revision,status.state,status.group?.current,status.protected,available,Math.floor(when/5),range.value,rows,clients.map(c=>[c.mac,c.ip,c.name,c.wifi,c.reachable])]);
 			if(boardKey!==key){
 				boardKey=key;
 				numbers.devices.textContent=String(cfg.macs.length);
@@ -291,10 +292,10 @@ return baseclass.extend({
 				const from=kind=>rows.filter(row=>row.state==='received'&&row.route===kind).length;
 				details.ok.textContent=latest?'代理 '+from('proxy')+' · 直连 '+from('direct'):'暂无实际下行数据';
 				numbers.problem.textContent=String(labels.problem);
-				details.problem.textContent=labels.pending+' 条连接中';
+				details.problem.textContent=labels.idle+' 空连接 · '+labels.rejected+' 已拒绝';
 				numbers.down.textContent=bytes(labels.download);
 				details.down.textContent='最近 '+rows.length+' 条连接';
-				caption.textContent='按连接发起时间统计，最多保留 120 条。';
+				caption.textContent='按发起时间统计，不含空连接和规则拒绝，最多保留 120 条。';
 				const issue=recentRows.filter(r=>r.route==='proxy'&&verdict(r)==='problem').length;
 				const proxyOK=recentRows.some(r=>r.route==='proxy'&&r.state==='received');
 				const text=!active?(status.protected?'服务异常，断线保护正阻止设备直连。':

@@ -10,6 +10,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{IpAddr, ToSocketAddrs},
+    path::Path,
     process::Stdio,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,14 +21,16 @@ const PRIVATE: &str = "订阅地址必须指向公网服务，内网和本机地
 const CONSENT: &str = "HTTP 会明文传输订阅链接和节点信息，请先确认允许本次 HTTP 拉取。";
 const DOWNGRADE: &str = "已阻止从 HTTPS 跳转到明文 HTTP，请检查订阅链接。";
 const DOWNLOAD: &str = "拉取失败，请检查订阅链接和路由器网络。已保留原设置。";
-const EXPIRED: &str = "订阅预览已更新或过期，请重新拉取并选择节点。";
-const CACHE: &str = "catalog.json";
-const TTL: u64 = 30 * 60;
+const EXPIRED: &str = "订阅已经更新或被移除，请刷新节点列表。";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Source {
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    label: String,
     pub updated: u64,
     pub count: usize,
 }
@@ -37,10 +40,11 @@ pub struct Selection {
     pub index: usize,
 }
 #[derive(Serialize, Deserialize)]
-struct Catalog {
+pub struct Catalog {
+    pub keys: Vec<String>,
     source: Source,
     token: String,
-    nodes: Vec<Value>,
+    pub nodes: Vec<Value>,
     skipped: usize,
 }
 
@@ -55,7 +59,7 @@ impl Source {
         let (host, scheme, port) = authority(&self.url)
             .map(|a| (a.host, a.scheme, a.port))
             .unwrap_or(("", "", 0));
-        json!({"host":host,"scheme":scheme,"port":port,"updated":self.updated,"count":self.count})
+        json!({"host":host,"scheme":scheme,"port":port,"updated":self.updated,"count":self.count,"id":self.id,"label":self.label})
     }
 }
 fn public_ip(ip: IpAddr) -> bool {
@@ -282,7 +286,12 @@ impl Catalog {
         }
         let count = nodes.len();
         Ok(Self {
+            keys: (0..count)
+                .map(|_| random_id())
+                .collect::<Result<Vec<_>>>()?,
             source: Source {
+                id: random_id()?,
+                label: String::new(),
                 url,
                 updated: now(),
                 count,
@@ -293,54 +302,258 @@ impl Catalog {
         })
     }
     fn response(&self) -> Value {
-        let nodes:Vec<_>=self.nodes.iter().enumerate().map(|(i,n)|json!({
-        "index":i,"type":n["type"],"name":n["name"].as_str().unwrap_or("").chars().take(64).collect::<String>(),
-        "udp":n["udp"]!=false&&!matches!(n["type"].as_str(),Some("http"|"ssh"))
-    })).collect();
+        let nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                json!({
+                    "id":self.keys[i],"index":i,"type":n["type"],
+                    "name":n["name"].as_str().unwrap_or("").chars().take(96).collect::<String>(),
+                    "udp":n["udp"]!=false&&!matches!(n["type"].as_str(),Some("http"|"ssh"))
+                })
+            })
+            .collect();
         json!({"ok":true,"source":self.source.public(),"token":self.token,"nodes":nodes,"skipped":self.skipped})
     }
-    fn cached() -> Result<Self> {
-        let value = fs::read(sys::path(CACHE)).map_err(|_| EXPIRED)?;
-        let catalog: Self = serde_json::from_slice(&value).map_err(|_| EXPIRED)?;
-        if now().saturating_sub(catalog.source.updated) > TTL {
-            sys::remove(CACHE);
-            return Err(EXPIRED);
+
+    fn replace_metadata(&mut self, old: &Self) {
+        self.source.id.clone_from(&old.source.id);
+        self.source.label.clone_from(&old.source.label);
+        // Identical nodes keep their ID when the provider changes ordering.
+        // A changed credential or address never silently reassigns a device.
+        let mut used = vec![false; old.nodes.len()];
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(j) = old
+                .nodes
+                .iter()
+                .enumerate()
+                .position(|(j, n)| !used[j] && node == n)
+            {
+                used[j] = true;
+                self.keys[i].clone_from(&old.keys[j]);
+            }
         }
-        Ok(catalog)
     }
 }
+
+const LIBRARY: &str = "/etc/phoneproxy/subscriptions";
+const READ_ERR: &str = "无法读取本地订阅。已保留原始文件，请检查磁盘与权限。";
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn random_id() -> Result<String> {
+    let mut b = [0u8; 12];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut b))
+        .map_err(|_| READ_ERR)?;
+    Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+}
+
+fn catalog_path(dir: &Path, id: &str) -> Result<std::path::PathBuf> {
+    if !valid_id(id) {
+        return Err(EXPIRED);
+    }
+    Ok(dir.join(format!("{id}.json")))
+}
+
+fn load_catalog(dir: &Path, id: &str) -> Result<Catalog> {
+    let p = catalog_path(dir, id)?;
+    let meta = fs::symlink_metadata(&p).map_err(|_| EXPIRED)?;
+    if !meta.is_file() || meta.len() > (MAX + 65536) as u64 {
+        return Err(READ_ERR);
+    }
+    let c: Catalog =
+        serde_json::from_slice(&fs::read(&p).map_err(|_| READ_ERR)?).map_err(|_| READ_ERR)?;
+    if c.source.id != id
+        || c.nodes.is_empty()
+        || c.nodes.len() != c.keys.len()
+        || c.keys.iter().any(|k| !valid_id(k))
+        || c.nodes.len() > 512
+    {
+        return Err(READ_ERR);
+    }
+    Ok(c)
+}
+
+fn ids(dir: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(list) => list,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        _ => return Err(READ_ERR),
+    };
+    let mut ids = Vec::new();
+    for f in entries {
+        let path = f.map_err(|_| READ_ERR)?.path();
+        if let Some(id) = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.strip_suffix(".json"))
+            .filter(|v| valid_id(v))
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+fn save_catalog(dir: &Path, c: &Catalog) -> Result<()> {
+    sys::private_dir(dir)?;
+    let path = catalog_path(dir, &c.source.id)?;
+    let bytes = serde_json::to_vec(c).map_err(|_| sys::WRITE_ERROR)?;
+    if bytes.len() > MAX + 65536 {
+        return Err("订阅列表过大，已保留上次的节点。");
+    }
+    sys::write(&path, &bytes)
+}
+pub fn summaries() -> Result<Value> {
+    let dir = Path::new(LIBRARY);
+    let mut feeds = Vec::new();
+    for id in ids(dir)? {
+        let c = load_catalog(dir, &id)?;
+        feeds.push(c.source.public());
+    }
+    feeds.sort_by_key(|v| std::cmp::Reverse(v["updated"].as_u64().unwrap_or(0)));
+    Ok(Value::Array(feeds))
+}
+pub fn lookup_many(wanted: &[String]) -> Result<std::collections::BTreeMap<String, Value>> {
+    let mut found = std::collections::BTreeMap::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let dir = Path::new(LIBRARY);
+    for id in ids(dir)? {
+        let c = load_catalog(dir, &id)?;
+        for (k, n) in c.keys.into_iter().zip(c.nodes) {
+            if wanted.contains(&k) {
+                found.insert(k, n);
+            }
+        }
+    }
+    Ok(found)
+}
+pub fn by_token(token: &str) -> Result<Catalog> {
+    if !valid_id(token) {
+        return Err(EXPIRED);
+    }
+    let dir = Path::new(LIBRARY);
+    for id in ids(dir)? {
+        let c = load_catalog(dir, &id)?;
+        if c.token == token {
+            return Ok(c);
+        }
+    }
+    Err(EXPIRED)
+}
+
+fn source_for(dir: &Path, url: &str) -> Result<Option<Catalog>> {
+    for id in ids(dir)? {
+        let c = load_catalog(dir, &id)?;
+        if c.source.url == url {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
+pub fn nodes(raw: &str) -> Result<Value> {
+    let form: Value = serde_json::from_str(raw).map_err(|_| BAD)?;
+    let id = form["id"].as_str().ok_or(EXPIRED)?;
+    let c = load_catalog(Path::new(LIBRARY), id)?;
+    let mut reply = c.response();
+    let active = sys::load()?;
+    reply["currentId"] = json!(active
+        .node
+        .as_ref()
+        .and_then(|n| c.nodes.iter().position(|v| v == n))
+        .map(|i| &c.keys[i]));
+    reply["tests"] = crate::bench::history(&c.keys);
+    Ok(reply)
+}
+pub fn manage(raw: &str) -> Result<Value> {
+    let _lock = sys::lock("subscribe.lock", false)?;
+    let _settings = sys::lock("config.lock", false)?;
+    let form: Value = serde_json::from_str(raw).map_err(|_| BAD)?;
+    let id = form["id"].as_str().ok_or(EXPIRED)?;
+    let dir = Path::new(LIBRARY);
+    let mut c = load_catalog(dir, id)?;
+    if form["token"] != c.token {
+        return Err(EXPIRED);
+    }
+    match form["op"].as_str() {
+        Some("rename") => {
+            let name = form["label"].as_str().unwrap_or("").trim();
+            if name.chars().any(char::is_control)
+                || name.chars().count() > 48
+                || name.contains("://")
+            {
+                return Err("请输入 48 字以内的订阅备注，不要填写链接。");
+            }
+            c.source.label = name.to_string();
+            save_catalog(dir, &c)?;
+        }
+        Some("remove") => {
+            let cfg = sys::load()?;
+            if cfg
+                .subscription
+                .as_ref()
+                .is_some_and(|sub| sub.url == c.source.url)
+                || c.keys.iter().any(|k| cfg.snapshots.contains_key(k))
+            {
+                return Err("当前配置还在使用此订阅。请先更换主节点并取消相关备用或设备绑定。");
+            }
+            fs::remove_file(catalog_path(dir, id)?).map_err(|_| sys::WRITE_ERROR)?;
+        }
+        _ => return Err("未知订阅操作。"),
+    }
+    Ok(json!({"ok":true,"feeds":summaries()?}))
+}
 pub fn pull(raw: &str) -> Result<Value> {
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
     struct Request {
-        #[serde(default)]
         url: String,
-        #[serde(default)]
+        id: String,
         cached: bool,
-        #[serde(default, rename = "allowHttp")]
         allow_http: bool,
     }
     let form: Request = serde_json::from_str(raw).map_err(|_| BAD)?;
     let _lock = sys::lock("subscribe.lock", false)?;
-    let url = if form.url.trim().is_empty() {
-        sys::load()?.subscription.ok_or("请先输入订阅链接。")?.url
+    let dir = Path::new(LIBRARY);
+    let (url, existing) = if !form.id.is_empty() {
+        if !form.url.trim().is_empty() {
+            return Err(BAD);
+        }
+        let c = load_catalog(dir, &form.id)?;
+        (c.source.url.clone(), Some(c))
     } else {
-        form.url.trim().to_owned()
+        let url = if form.url.trim().is_empty() {
+            sys::load()?.subscription.ok_or("请先输入订阅链接。")?.url
+        } else {
+            form.url.trim().to_owned()
+        };
+        let c = source_for(dir, &url)?;
+        (url, c)
     };
     if form.cached {
-        let c = Catalog::cached()?;
-        if c.source.url != url {
-            return Err(EXPIRED);
-        }
-        return Ok(c.response());
+        return existing
+            .map(|c| c.response())
+            .ok_or("本机尚未保存完整列表，请先更新订阅。");
     }
-    let raw = fetch(&url, form.allow_http)?;
-    let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| DOWNLOAD)?;
-    let c = Catalog::parse(url, &raw, id.trim().to_owned())?;
-    sys::write(
-        &sys::path(CACHE),
-        &serde_json::to_vec(&c).map_err(|_| DOWNLOAD)?,
-    )?;
-    Ok(c.response())
+    if existing.is_none() && ids(dir)?.len() >= 8 {
+        return Err("已保存 8 个订阅，请先删除不用的订阅。");
+    }
+    let data = fetch(&url, form.allow_http)?;
+    let mut c = Catalog::parse(url, &data, random_id()?)?;
+    if let Some(prev) = existing {
+        c.replace_metadata(&prev);
+    }
+    sys::private_dir(Path::new("/etc/phoneproxy"))?;
+    save_catalog(dir, &c)?;
+    let mut result = c.response();
+    result["feeds"] = summaries()?;
+    Ok(result)
 }
 
 /// A local, read-only diagnostic. Do not generate a token, use or replace
@@ -361,17 +574,20 @@ pub fn resolve(next: &mut Config, old: &Config) -> Result<()> {
     // A request can reference a preview by opaque token and index. Neither a
     // submitted URL nor a browser-supplied node may substitute its contents.
     next.subscription = None;
+    next.primary_id = None;
     if next.mode != Mode::Subscription {
         return Ok(());
     }
     if let Some(sel) = next.selection.take() {
-        let catalog = Catalog::cached()?;
+        let catalog = by_token(&sel.token)?;
         if sel.token.is_empty() || sel.token != catalog.token {
             return Err(EXPIRED);
         }
+        next.primary_id = Some(catalog.keys.get(sel.index).ok_or(EXPIRED)?.clone());
         next.node = Some(catalog.nodes.into_iter().nth(sel.index).ok_or(EXPIRED)?);
         next.subscription = Some(catalog.source);
     } else if old.mode == Mode::Subscription {
+        next.primary_id.clone_from(&old.primary_id);
         next.node.clone_from(&old.node);
         next.subscription.clone_from(&old.subscription);
     } else {
@@ -379,20 +595,51 @@ pub fn resolve(next: &mut Config, old: &Config) -> Result<()> {
     }
     Ok(())
 }
-pub fn expire() {
-    if sys::path(CACHE)
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_secs() > TTL)
-    {
-        sys::remove(CACHE);
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_feed_survives_age_reorder_and_failed_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("feeds");
+        let url = "https://service.example/fixture-only";
+        let a = "{type: socks5, name: North, server: north.example, port: 1080}";
+        let b = "{type: http, name: South, server: south.example, port: 8080}";
+        let mut feed =
+            Catalog::parse(url.into(), &format!("[{a}, {b}]"), random_id().unwrap()).unwrap();
+        feed.source.updated = 1;
+        save_catalog(&dir, &feed).unwrap();
+        let path = catalog_path(&dir, &feed.source.id).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let restored = load_catalog(&dir, &feed.source.id).unwrap();
+        assert_eq!(restored.response(), feed.response());
+        assert!(Catalog::parse(url.into(), "proxies: []", random_id().unwrap()).is_err());
+        assert_eq!(
+            load_catalog(&dir, &feed.source.id).unwrap().token,
+            feed.token
+        );
+        let mut refresh =
+            Catalog::parse(url.into(), &format!("[{b}, {a}]"), random_id().unwrap()).unwrap();
+        refresh.replace_metadata(&feed);
+        assert_eq!(refresh.source.id, feed.source.id);
+        assert_eq!(refresh.keys[1], feed.keys[0]);
+        assert_ne!(refresh.token, feed.token);
+        save_catalog(&dir, &refresh).unwrap();
+        assert_eq!(ids(&dir).unwrap().len(), 1);
+        assert!(!refresh.response().to_string().contains("north.example"));
+        assert!(!refresh.response().to_string().contains("fixture-only"));
+        assert!(catalog_path(&dir, "../config").is_err());
+        let mut replaced = Catalog::parse(
+            url.into(),
+            &format!("[{}]", a.replace("north.example", "new.example")),
+            random_id().unwrap(),
+        )
+        .unwrap();
+        replaced.replace_metadata(&refresh);
+        assert!(!refresh.keys.contains(&replaced.keys[0]));
+    }
     #[test]
     fn plain_http_is_per_request_and_cannot_downgrade_tls() {
         let url = "http://1.1.1.1:11111/opaque/clmi.yaml?token=fixture";
@@ -421,13 +668,15 @@ mod tests {
             8443
         );
         let source = Source {
+            id: String::new(),
+            label: String::new(),
             url: url.into(),
             updated: 10,
             count: 3,
         };
         assert_eq!(
             source.public(),
-            json!({"host":"1.1.1.1","port":11111,"scheme":"http","updated":10,"count":3})
+            json!({"host":"1.1.1.1","port":11111,"scheme":"http","updated":10,"count":3,"id":"","label":""})
         );
         assert_eq!(check(url, false), Err(CONSENT));
     }

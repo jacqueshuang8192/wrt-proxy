@@ -82,8 +82,8 @@ fn original(_: &TcpStream) -> Option<SocketAddr> {
     None
 }
 
-async fn tunnel(target: SocketAddr, meter: &Meter) -> io::Result<TcpStream> {
-    let mut upstream = TcpStream::connect(("127.0.0.1", rules::SOCKS)).await?;
+async fn tunnel(target: SocketAddr, meter: &Meter, port: u16) -> io::Result<TcpStream> {
+    let mut upstream = TcpStream::connect(("127.0.0.1", port)).await?;
     meter.port.store(upstream.local_addr()?.port(), Relaxed);
     upstream.set_nodelay(true)?;
     upstream.write_all(&[5, 1, 0]).await?;
@@ -120,7 +120,7 @@ async fn tunnel(target: SocketAddr, meter: &Meter) -> io::Result<TcpStream> {
     upstream.read_exact(&mut bound[..length + 2]).await?;
     Ok(upstream)
 }
-async fn forward(mut client: TcpStream, target: SocketAddr, meter: Arc<Meter>) -> u8 {
+async fn forward(mut client: TcpStream, target: SocketAddr, meter: Arc<Meter>, port: u16) -> u8 {
     // Reclaim abandoned slots after a station disappears without a FIN.
     // A quiet but reachable connection can stay open indefinitely.
     let _ = socket2::SockRef::from(&client).set_tcp_keepalive(
@@ -129,7 +129,7 @@ async fn forward(mut client: TcpStream, target: SocketAddr, meter: Arc<Meter>) -
             .with_interval(Duration::from_secs(15))
             .with_retries(4),
     );
-    let socket = match timeout(Duration::from_secs(14), tunnel(target, &meter)).await {
+    let socket = match timeout(Duration::from_secs(14), tunnel(target, &meter, port)).await {
         Ok(Ok(s)) => s,
         Ok(Err(_)) => return log::REFUSED,
         Err(_) => return log::TIMEOUT,
@@ -164,7 +164,13 @@ fn bind(port: u16, ipv6: bool) -> io::Result<TcpListener> {
     s.listen(128)?;
     TcpListener::from_std(s.into())
 }
-async fn accept(listener: TcpListener, mac: String, book: Journal, slots: Arc<Semaphore>) {
+async fn accept(
+    listener: TcpListener,
+    mac: String,
+    book: Journal,
+    slots: Arc<Semaphore>,
+    port: u16,
+) {
     loop {
         let Ok((stream, src)) = listener.accept().await else {
             sleep(Duration::from_millis(150)).await;
@@ -184,7 +190,7 @@ async fn accept(listener: TcpListener, mac: String, book: Journal, slots: Arc<Se
         };
         tokio::spawn(async move {
             let _permit = permit;
-            let stage = forward(stream, target, meter.clone()).await;
+            let stage = forward(stream, target, meter.clone(), port).await;
             meter.stage.store(stage, Relaxed);
         });
     }
@@ -201,6 +207,18 @@ async fn observe(listener: UnixListener, book: Journal) {
             let Ok(Ok(op)) = timeout(Duration::from_secs(1), socket.read_u8()).await else {
                 return;
             };
+            if op == b'U' {
+                let updated = if let Ok(config) = sys::load() {
+                    book.lock().is_ok_and(|mut b| {
+                        b.set_policy(&config);
+                        true
+                    })
+                } else {
+                    false
+                };
+                let _ = socket.write_all(if updated { b"1" } else { b"0" }).await;
+                return;
+            }
             let reply = {
                 let Ok(mut b) = book.lock() else { return };
                 match op {
@@ -229,14 +247,18 @@ async fn serve(
             if v6 && !std::path::Path::new("/proc/net/if_inet6").exists() {
                 continue;
             }
-            listeners.push((bind(rules::ingress(i), v6)?, mac.clone()));
+            listeners.push((
+                bind(rules::ingress(i), v6)?,
+                mac.clone(),
+                crate::egress::socks(&c, i),
+            ));
         }
     }
     sys::remove(log::EVENTS);
     let events = UnixListener::bind(sys::path(log::EVENTS))?;
     let slots = Arc::new(Semaphore::new(512));
-    for (socket, mac) in listeners {
-        tokio::spawn(accept(socket, mac, book.clone(), slots.clone()));
+    for (socket, mac, port) in listeners {
+        tokio::spawn(accept(socket, mac, book.clone(), slots.clone(), port));
     }
     tokio::spawn(observe(events, book.clone()));
     tokio::spawn(async move {
@@ -259,7 +281,6 @@ async fn serve(
                 if let Ok(mut b) = book.lock() {
                     b.prune();
                 }
-                crate::subscription::expire();
             }
         }
     });

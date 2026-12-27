@@ -58,7 +58,12 @@ impl Listeners {
             .collect();
         required.iter().all(|p| {
             [true, false].into_iter().all(|tcp| {
-                if !tcp && matches!(*p, crate::rules::SOCKS | crate::activity::PROBE_PORT) {
+                if !tcp
+                    && matches!(
+                        *p,
+                        crate::rules::SOCKS | crate::activity::PROBE_PORT | 18141..=18172
+                    )
+                {
                     return true;
                 }
                 self.0

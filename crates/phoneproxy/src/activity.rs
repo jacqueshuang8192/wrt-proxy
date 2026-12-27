@@ -65,6 +65,7 @@ impl Meter {
             return ("received", "已收到下行数据");
         }
         match self.stage.load(Relaxed) {
+            CLOSED | BROKEN if self.tx.load(Relaxed) == 0 => ("idle", "未发送应用数据即关闭"),
             CLOSED => ("empty", "连接已结束，未收到回传"),
             REFUSED => ("failed", "节点拒绝或无法建立隧道"),
             TIMEOUT => ("failed", "连接代理超时"),
@@ -90,10 +91,12 @@ struct Entry {
     target: String,
     meter: Arc<Meter>,
     decision: Option<Decision>,
+    node: Option<String>,
 }
 #[derive(Default)]
 pub struct Book {
     policy: Routing,
+    labels: std::collections::BTreeMap<String, String>,
     items: VecDeque<Entry>,
     next: u64,
     cleared_udp: Vec<String>,
@@ -103,8 +106,13 @@ impl Book {
     pub fn journal(c: &Config) -> Journal {
         Arc::new(Mutex::new(Self {
             policy: c.routing.clone().unwrap_or_default(),
+            labels: crate::egress::names(c),
             ..Default::default()
         }))
+    }
+    pub fn set_policy(&mut self, c: &Config) {
+        self.policy = c.routing.clone().unwrap_or_default();
+        self.labels = crate::egress::names(c);
     }
     fn add(&mut self, mac: &str, src: IpAddr, target: String, flow: String) -> Arc<Meter> {
         self.next = self.next.wrapping_add(1);
@@ -117,6 +125,7 @@ impl Book {
             source: src,
             target,
             meter: meter.clone(),
+            node: None,
             decision: if self.policy.active() {
                 None
             } else {
@@ -165,7 +174,7 @@ impl Book {
                 json!({"id":e.id,"time":e.stamp,"last":e.meter.last.load(Relaxed).max(e.stamp),
             "mac":e.mac,"source":e.source.to_string(),"target":e.target,
             "protocol":if e.flow.is_empty(){"TCP"}else{"UDP"},
-            "route":action.map(Action::name).unwrap_or("unknown"),
+            "node":e.node, "route":action.map(Action::name).unwrap_or("unknown"),
             "rule":e.decision.as_ref().map(|d|&d.label),
             "upload":e.meter.tx.load(Relaxed),"download":e.meter.rx.load(Relaxed),
             "state":state,"detail":detail})
@@ -240,6 +249,10 @@ impl Book {
                     id.to_owned(),
                 );
                 if let Some(e) = self.items.front_mut() {
+                    e.node = row["chains"][0]
+                        .as_str()
+                        .and_then(|v| self.labels.get(v))
+                        .cloned();
                     e.decision = decision;
                 }
                 meter
@@ -255,7 +268,7 @@ impl Book {
 
 // Read private stdout continuously so short-lived TCP flows are included.
 // Keep only normalized rule names and actions, matched by local SOCKS port.
-pub fn observe_decisions(stdout: impl Read, book: Journal, policy: Routing) {
+pub fn observe_decisions(stdout: impl Read, book: Journal) {
     let mut input = BufReader::new(stdout);
     let mut buf = Vec::with_capacity(512);
     let mut skip = false;
@@ -276,21 +289,38 @@ pub fn observe_decisions(stdout: impl Read, book: Journal, policy: Routing) {
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
-        let Some((port, decision)) = policy.tcp_decision(line) else {
+        if !line.contains("[TCP] ") {
+            continue;
+        }
+        let Ok(mut b) = book.lock() else { break };
+        let Some((port, decision)) = b.policy.tcp_decision(line) else {
             continue;
         };
-        let Ok(mut b) = book.lock() else { break };
+        let key = line
+            .rsplit_once(" using ")
+            .map(|(_, key)| key.trim().trim_end_matches('"'))
+            .or_else(|| {
+                line.split_once("[TCP] dial ")
+                    .and_then(|(_, s)| s.split_whitespace().next())
+            })
+            .unwrap_or_default();
+        let key = key
+            .strip_prefix("PhoneProxy[")
+            .and_then(|k| k.strip_suffix(']'))
+            .unwrap_or(key);
+        let node = b.labels.get(key).cloned();
         if let Some(row) = b
             .items
             .iter_mut()
             .find(|e| e.flow.is_empty() && e.meter.port.load(Relaxed) == port)
         {
             row.decision = Some(decision);
+            row.node = node;
         }
     }
 }
 
-fn control(socket: &str, request: &str, seconds: u64) -> Option<(u16, Value)> {
+pub(crate) fn control(socket: &str, request: &str, seconds: u64) -> Option<(u16, Value)> {
     let mut s = UnixStream::connect(socket).ok()?;
     let deadline = Some(Duration::from_secs(seconds));
     s.set_read_timeout(deadline).ok()?;
@@ -341,7 +371,7 @@ pub fn read(clear: bool) -> Value {
         s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
         s.write_all(if clear { b"C" } else { b"R" }).ok()?;
         let mut raw = Vec::new();
-        s.take(96 * 1024).read_to_end(&mut raw).ok()?;
+        s.take(200 * 1024).read_to_end(&mut raw).ok()?;
         serde_json::from_slice(&raw).ok()
     };
     let Some(mut report) = get() else {
@@ -363,7 +393,7 @@ pub fn read(clear: bool) -> Value {
 
 // Only fixed endpoints are probed. Neither the current subscription nor
 // a caller-provided URL can become a connectivity test target.
-fn trace(via: bool, port: u16) -> std::result::Result<IpAddr, &'static str> {
+pub(crate) fn trace(via: bool, port: u16) -> std::result::Result<IpAddr, &'static str> {
     let mut cmd = sys::command("curl");
     cmd.args([
         "-q",
@@ -408,7 +438,7 @@ fn trace(via: bool, port: u16) -> std::result::Result<IpAddr, &'static str> {
 const PROBE_SOCKET: &str = "/var/run/phoneproxy/probe/check.sock";
 pub const PROBE_PORT: u16 = 17939;
 
-fn temporary(c: &Config) -> crate::config::Result<Value> {
+pub(crate) fn temporary(c: &Config, benchmark: bool) -> crate::config::Result<Value> {
     use crate::ports::Listeners;
     if Listeners::read(&[PROBE_PORT]).busy() {
         return Err("本机检测端口 17939 正在使用。");
@@ -419,6 +449,8 @@ fn temporary(c: &Config) -> crate::config::Result<Value> {
     // The exit test must traverse the chosen node even if the user's
     // ordinary rules would select DIRECT or REJECT for this hostname.
     test_config.routing = None;
+    test_config.egress = None;
+    test_config.snapshots.clear();
     let mut cfg = test_config.mihomo()?;
     let map = cfg.as_object_mut().ok_or("检测配置无效。")?;
     for key in ["tproxy-port", "redir-port", "dns"] {
@@ -442,7 +474,11 @@ fn temporary(c: &Config) -> crate::config::Result<Value> {
             break Err("节点参数不兼容，临时检测实例启动失败。");
         }
         if Listeners::read(&[PROBE_PORT]).owned_by(&[PROBE_PORT], child.id()) {
-            break Ok(measure(c, PROBE_PORT, PROBE_SOCKET));
+            break Ok(if benchmark {
+                crate::bench::measure(PROBE_PORT)
+            } else {
+                measure(c, PROBE_PORT, PROBE_SOCKET)
+            });
         }
         std::thread::sleep(Duration::from_millis(80));
     };
@@ -465,6 +501,7 @@ pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
     let cfg = if candidate {
         let mut draft = c.clone();
         draft.mode = crate::config::Mode::Subscription;
+        draft.egress = Some(Default::default());
         draft.enabled = false;
         draft.udp = crate::config::Udp::Block;
         draft.selection =
@@ -477,14 +514,9 @@ pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
         return Err("请先保存节点或从订阅中选择节点。");
     }
     let recycle = !c.enabled && !sys::path("mihomo").exists();
-    let mut test = temporary(&cfg);
+    let mut test = temporary(&cfg, false);
     // The check never changes the saved config, firewall, or active core.
-    for path in ["probe/config.yaml", "probe/check.sock", "probe/cache.db"] {
-        sys::remove(path);
-    }
-    if recycle {
-        sys::remove("mihomo");
-    }
+    cleanup_probe(recycle);
     if let Ok(report) = test.as_mut() {
         report["revision"] = json!(c.revision);
         report["preview"] = json!(candidate);
@@ -523,9 +555,39 @@ fn measure(c: &Config, port: u16, controller: &str) -> Value {
 }
 use std::time::Instant;
 
+pub(crate) fn cleanup_probe(recycle: bool) {
+    for path in ["probe/config.yaml", "probe/check.sock", "probe/cache.db"] {
+        sys::remove(path);
+    }
+    if recycle {
+        sys::remove("mihomo");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closed_without_payload_and_group_names() {
+        let m = Meter::default();
+        m.stage.store(CLOSED, Relaxed);
+        assert_eq!(m.status(now()).0, "idle");
+        m.update(true, 12);
+        assert_eq!(m.status(now()).0, "empty");
+        let journal = Book::journal(&Config::default());
+        let meter = {
+            let mut book = journal.lock().unwrap();
+            book.labels
+                .insert("PP_MAIN".to_string(), "primary".to_string());
+            book.tcp("test", "192.168.1.4".parse().unwrap(), None)
+        };
+        meter.port.store(41023, Relaxed);
+        observe_decisions(&b"[TCP] 127.0.0.1:41023 --> hidden.example:443 match Match using PhoneProxy[PP_MAIN]\n"[..],journal.clone());
+        let record = journal.lock().unwrap().snapshot();
+        assert_eq!(record["entries"][0]["node"], "primary");
+        assert_eq!(record["entries"][0]["route"], "proxy");
+        assert!(!record.to_string().contains("hidden.example"));
+    }
     #[test]
     fn no_false_positive() {
         let mut book = Book::default();

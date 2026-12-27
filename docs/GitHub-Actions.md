@@ -4,7 +4,7 @@
 
 ## 在仓库中运行
 
-1. 如果拿到的是 `PhoneProxy-GitHub-1.4.0.zip`，请先解压。确认仓库根目录同时包含 `.github/workflows/openwrt.yml`、`Makefile`、`root/`、`tools/`、`crates/`、`.cargo/config.toml`、`Cargo.toml` 和 `Cargo.lock`。macOS 在 Finder 中按 ⌘ + Shift + . 可显示隐藏文件。
+1. 如果拿到的是 `PhoneProxy-GitHub-1.5.0.zip`，请先解压。确认仓库根目录同时包含 `.github/workflows/openwrt.yml`、`Makefile`、`root/`、`tools/`、`crates/`、`.cargo/config.toml`、`Cargo.toml` 和 `Cargo.lock`。macOS 在 Finder 中按 ⌘ + Shift + . 可显示隐藏文件。
 2. 将**解压后的源码**提交到自己的 GitHub 仓库。请保留隐藏的 `.github` 目录。无需提交 `target/`、`.work/` 或 `dist/`。工作流会重新生成这些构建产物。
 3. 在 GitHub **Actions → Build OpenWrt packages** 里查看结果。推送到 `main`、`master`、推送 `v*` 标签或提交 PR 会触发构建。工作流文件进入默认分支后，也可点 **Run workflow** 手动运行。
 4. 在运行摘要点击所需的 APK 或 IPK。每个文件以原格式单独上传。完整 Mac 离线包已经是 ZIP，解压后可使用安装脚本。校验请下载同次运行的 `SHA256SUMS`。
@@ -44,7 +44,7 @@ GitHub 直接下载的包名带有 `arm64` 或 `lite`，便于区分。两个版
 在同一目录保存一份安装包和校验清单后，可以在 Mac 终端逐个验证。请按实际文件名修改命令。
 
 ```sh
-grep '  luci-app-phoneproxy-arm64-1.4.0-r1.apk$' SHA256SUMS | shasum -a 256 -c -
+grep '  luci-app-phoneproxy-arm64-1.5.0-r1.apk$' SHA256SUMS | shasum -a 256 -c -
 ```
 
 包不含官方签名。若 LuCI 拒绝未签名的 APK，请核对来源和校验结果后仅对该本地文件使用 `apk add --allow-untrusted`。无需修改全局认证配置。
@@ -72,7 +72,7 @@ python3 tools/release.py
 (cd dist/downloads && sha256sum -c SHA256SUMS)
 ```
 
-所有独立下载文件生成在 `dist/downloads/`，源码压缩包在 `dist/`。本地已有镜像时可用 `--cache` 指定缓存目录，每次仍校验摘要。更新版本时修改 `Makefile` 中的 `PKG_VERSION` 和 `PKG_RELEASE`，同步 Cargo 工作空间版本、Cargo.lock 及文档。标签格式示例为 `v1.4.0`，与 `PKG_VERSION` 不一致会停止打包。
+所有独立下载文件生成在 `dist/downloads/`，源码压缩包在 `dist/`。本地已有镜像时可用 `--cache` 指定缓存目录，每次仍校验摘要。更新版本时修改 `Makefile` 中的 `PKG_VERSION` 和 `PKG_RELEASE`，同步 Cargo 工作空间版本、Cargo.lock 及文档。标签格式示例为 `v1.5.0`，与 `PKG_VERSION` 不一致会停止打包。
 
 
 ## 本地签名 APK

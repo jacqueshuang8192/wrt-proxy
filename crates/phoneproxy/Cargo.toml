@@ -15,6 +15,9 @@ serde_json.workspace = true
 libc = "0.2"
 signal-hook = "0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+maxminddb = "0.26"
+regex-lite = "0.1"
+ipnet = "2"
 
 [dev-dependencies]
 tempfile = "3"

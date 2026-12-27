@@ -50,6 +50,12 @@ pub struct Config {
     pub subscription: Option<crate::subscription::Source>,
     #[serde(default, skip_serializing)]
     pub selection: Option<crate::subscription::Selection>,
+    #[serde(default)]
+    pub egress: Option<crate::egress::Plan>,
+    #[serde(default, rename = "primaryId", skip_serializing_if = "Option::is_none")]
+    pub primary_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub snapshots: std::collections::BTreeMap<String, Value>,
 }
 
 impl Default for Config {
@@ -68,6 +74,9 @@ impl Default for Config {
             keep_password: false,
             subscription: None,
             selection: None,
+            egress: Some(Default::default()),
+            primary_id: None,
+            snapshots: Default::default(),
         }
     }
 }
@@ -207,6 +216,7 @@ impl Config {
         } else if self.enabled {
             return Err("请填写代理或选择一个 Mihomo 节点。");
         }
+        crate::egress::validate(&mut self)?;
         self.keep_password = false;
         Ok(self)
     }
@@ -242,11 +252,14 @@ impl Config {
             }
             n["password"] = prev["password"].clone();
         }
+        crate::egress::hydrate(&mut self, old)?;
         self.validate()
     }
 
     pub fn public(&self) -> Value {
         let mut result = json!(self);
+        result.as_object_mut().unwrap().remove("snapshots");
+        result["savedNodes"]=json!(self.snapshots.iter().map(|(id,n)|json!({"id":id,"name":n["name"],"type":n["type"],"udp":n["udp"]!=false&&!matches!(n["type"].as_str(),Some("http"|"ssh"))})).collect::<Vec<_>>());
         if let Some(sub) = &self.subscription {
             result["subscription"] = sub.public();
         }
@@ -297,12 +310,14 @@ impl Config {
             });
         }
         self.routing.clone().unwrap_or_default().configure(&mut v);
+        crate::egress::configure(self, &mut v);
+        v["log-level"] = json!("info");
         Ok(v)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     pub fn sample() -> Config {
         Config {

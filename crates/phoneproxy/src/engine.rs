@@ -454,16 +454,13 @@ fn launch(signals: &mut Signals) -> Result<()> {
     }
     let book = crate::activity::Book::journal(&c);
     let mut cmd = sys::core_command(&core, &live);
-    if c.routing.as_ref().is_some_and(|p| p.active()) {
-        cmd.stdout(std::process::Stdio::piped());
-    }
+    cmd.stdout(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| sys::CORE_ERROR)?;
     let log_thread = if let Some(pipe) = child.stdout.take() {
         let logbook = book.clone();
-        let policy = c.routing.clone().unwrap_or_default();
         match std::thread::Builder::new()
             .name("pp-routes".into())
-            .spawn(move || crate::activity::observe_decisions(pipe, logbook, policy))
+            .spawn(move || crate::activity::observe_decisions(pipe, logbook))
         {
             Ok(t) => Some(t),
             Err(_) => {
@@ -522,6 +519,71 @@ pub fn activate(c: &Config) -> std::result::Result<(), String> {
     Err("等待 Mihomo 启动超时。".into())
 }
 
+// Topology changes require new nftables selectors or new sockets. Everything
+// else can be replaced inside the same Mihomo instance on its private API.
+pub fn same_topology(old: &Config, next: &Config) -> bool {
+    old.enabled
+        && next.enabled
+        && old.macs == next.macs
+        && old.device == next.device
+        && old.udp == next.udp
+        && old.dns == next.dns
+        && old.protect == next.protect
+        && rules::ports(old) == rules::ports(next)
+}
+
+pub fn reload(c: &Config) -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    const ERR: &str = "无法热更新，正在重新加载服务。";
+    let pid = core_pid().ok_or(ERR)?;
+    if sys::text("state") != "running" || !table(rules::TABLE) || c.protect && !table(rules::LOCK) {
+        return Err(ERR);
+    }
+    let dir = path("live");
+    if let Some(r) = &c.routing {
+        r.link_data(&dir)?;
+    }
+    write(
+        &dir.join("config.yaml"),
+        &serde_json::to_vec(&c.mihomo()?).map_err(|_| sys::WRITE_ERROR)?,
+    )?;
+    let mut sock = UnixStream::connect(crate::activity::CONTROL).map_err(|_| ERR)?;
+    let timeout = Some(Duration::from_secs(8));
+    sock.set_read_timeout(timeout).map_err(|_| ERR)?;
+    sock.set_write_timeout(timeout).map_err(|_| ERR)?;
+    sock.write_all(b"PUT /configs?force=false HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").map_err(|_|ERR)?;
+    let mut response = Vec::new();
+    sock.take(8192)
+        .read_to_end(&mut response)
+        .map_err(|_| ERR)?;
+    if !matches!(
+        std::str::from_utf8(&response)
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)),
+        Some("204")
+    ) {
+        return Err(ERR);
+    }
+    let ports = rules::ports(c);
+    if core_pid() != Some(pid) || !Listeners::read(&ports).owned_by(&ports, pid) {
+        return Err(ERR);
+    }
+    let mut event = UnixStream::connect(path(crate::activity::EVENTS)).map_err(|_| ERR)?;
+    event
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|_| ERR)?;
+    event.write_all(b"U").map_err(|_| ERR)?;
+    let mut ok = [0u8];
+    event.read_exact(&mut ok).map_err(|_| ERR)?;
+    if ok[0] != b'1' {
+        return Err(ERR);
+    }
+    Ok(())
+}
+
 fn tproxy() -> bool {
     if Path::new("/sys/module/nft_tproxy").exists() {
         return true;
@@ -565,12 +627,16 @@ pub fn status() -> Value {
         }
     }
     let mut clients = serde_json::Map::new();
+    let mut group = Value::Null;
     if let Ok(cfg) = sys::load() {
+        if state == "running" {
+            group = crate::egress::status(&cfg);
+        }
         for (i, mac) in cfg.macs.iter().enumerate() {
             clients.insert(mac.clone(), rules::counts(&ruleset, Some(i)));
         }
     }
-    json!({"state":state,"error":error,"core":sys::core_path().unwrap_or_default(),
+    json!({"state":state,"group":group,"error":error,"core":sys::core_path().unwrap_or_default(),
         "counts":rules::counts(&ruleset,None),"perDevice":clients,"protected":protected,"tproxy":tproxy(),
         "lastRepair":sys::text("repaired").parse::<u64>().ok(),
         "backend":"rust","version":env!("CARGO_PKG_VERSION")})

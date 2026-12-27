@@ -1,10 +1,13 @@
 //! Both rpcd's exec plugin and the procd supervisor use this executable.
 mod activity;
+mod bench;
 mod config;
 mod devices;
+mod egress;
 mod engine;
 mod policy;
 mod ports;
+mod preview;
 mod relay;
 mod rules;
 mod subscription;
@@ -32,6 +35,15 @@ fn parse_save(raw: &str, old: &Config) -> config::Result<Config> {
 }
 
 fn save(old: &Config, next: &Config) -> Result<Value, String> {
+    let mut current = old.clone();
+    current.revision = next.revision;
+    if serde_json::to_value(&current).ok() == serde_json::to_value(next).ok()
+        && (!next.enabled || engine::status()["state"] == "running")
+    {
+        return Ok(
+            json!({"ok":true,"config":old.public(),"status":engine::status(),"applied":"unchanged"}),
+        );
+    }
     if next.enabled {
         if let Err(msg) = engine::preflight(next) {
             if !old.enabled {
@@ -41,6 +53,11 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
         }
     }
     system::store(next)?;
+    if engine::same_topology(old, next) && engine::reload(next).is_ok() {
+        return Ok(
+            json!({"ok":true,"config":next.public(),"status":engine::status(),"applied":"hot"}),
+        );
+    }
     if let Err(error) = engine::activate(next) {
         system::store(old)?;
         let tail = if engine::activate(old).is_ok() {
@@ -50,7 +67,7 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
         };
         return Err(format!("{error} {tail}"));
     }
-    Ok(json!({"ok":true,"config":next.public(),"status":engine::status()}))
+    Ok(json!({"ok":true,"config":next.public(),"status":engine::status(),"applied":"restart"}))
 }
 
 fn rpc(method: &str) -> Result<Value, String> {
@@ -58,14 +75,15 @@ fn rpc(method: &str) -> Result<Value, String> {
         "activity" => Ok(activity::read(false)),
         "clear" => Ok(activity::read(true)),
         "probe" => Ok(activity::probe(&system::load()?, &system::read_request()?)?),
+        "nodes" => Ok(subscription::nodes(&system::read_request()?)?),
+        "manage" => Ok(subscription::manage(&system::read_request()?)?),
+        "benchmark" => Ok(bench::run(&system::read_request()?)?),
+        "match" => Ok(preview::run(&system::read_request()?)?),
         "subscribe" => Ok(subscription::pull(&system::read_request()?)?),
         "devices" => Ok(devices::list()),
-        "status" => {
-            subscription::expire();
-            Ok(engine::status())
-        }
+        "status" => Ok(engine::status()),
         "get" => Ok(
-            json!({"config":system::load()?.public(),"status":engine::status(),"geo":policy::catalog()}),
+            json!({"config":system::load()?.public(),"status":engine::status(),"geo":policy::catalog(),"feeds":subscription::summaries().unwrap_or_else(|_|json!([]))}),
         ),
         "save" | "disable" => {
             let _lock = system::lock("config.lock", false)?;
@@ -85,7 +103,7 @@ fn rpc(method: &str) -> Result<Value, String> {
 }
 
 fn schema() -> Value {
-    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false,"id":""},"nodes":{"id":""},"manage":{"id":"","op":"","label":"","token":""},"benchmark":{"token":"","index":0},"match":{"target":"","ip":"","port":0,"network":"","mac":"","routing":""},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
 }
 
 fn main() -> ExitCode {
@@ -156,13 +174,13 @@ mod tests {
         let acl = &acl["luci-app-phoneproxy"];
         assert_eq!(
             acl["read"],
-            json!({"ubus":{"phoneproxy":["get","devices","status","activity"]}})
+            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match"]}})
         );
         assert_eq!(
             acl["write"],
-            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear"]}})
+            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark"]}})
         );
-        assert_eq!(schema().as_object().unwrap().len(), 9);
+        assert_eq!(schema().as_object().unwrap().len(), 13);
         assert_eq!(schema()["subscribe"]["allowHttp"], false);
     }
     #[test]

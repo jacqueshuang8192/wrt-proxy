@@ -41,7 +41,7 @@ def submit(data, expected=True):
 
 def apply(mode, node, *, devices=(MAC_A,), udp='block', dns='router', protect=True, **opts):
     c = dict(api('get')['config'], enabled=True, mode=mode, node=node,
-             macs=list(devices), udp=udp, dns=dns, protect=protect, routing={"mode":"global"})
+             macs=list(devices), udp=udp, dns=dns, protect=protect, routing={"mode":"global"},egress={"strategy":"single"})
     result = submit({**c, **opts})
     assert result['status']['state'] == 'running' and result['status']['protected'] == protect
     return result['config']
