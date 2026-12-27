@@ -53,6 +53,8 @@ pub struct Item {
     pub kind: String,
     pub value: String,
     pub action: Action,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
 }
@@ -68,6 +70,7 @@ fn defaults() -> Vec<Item> {
             kind: kind.into(),
             value: value.into(),
             action: Action::Direct,
+            target: String::new(),
             enabled: true,
         })
         .collect()
@@ -81,6 +84,8 @@ pub struct Routing {
     pub items: Vec<Item>,
     #[serde(default)]
     pub fallback: Action,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_target: String,
     #[serde(default = "enabled")]
     pub cn_dns: bool,
 }
@@ -91,6 +96,7 @@ impl Default for Routing {
             mode: RoutingMode::Global,
             items: defaults(),
             fallback: Action::Proxy,
+            fallback_target: String::new(),
             cn_dns: true,
         }
     }
@@ -111,6 +117,12 @@ fn normalize_cidr(text: &str, v6: bool) -> Result<String> {
 }
 impl Item {
     fn validate(&mut self) -> Result<()> {
+        if self.action != Action::Proxy {
+            self.target.clear();
+        }
+        if !self.target.is_empty() && !crate::egress::is_ref(&self.target) {
+            return Err("规则出口无效，请重新选择。");
+        }
         let value = self.value.trim();
         if value.is_empty()
             || value.len() > 253
@@ -160,7 +172,7 @@ impl Item {
         };
         Ok(())
     }
-    fn compile(&self) -> String {
+    fn compile(&self, proxy: &str) -> String {
         let option = if matches!(self.kind.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
             ",no-resolve"
         } else {
@@ -170,13 +182,25 @@ impl Item {
             "{},{},{}{option}",
             self.kind,
             self.value,
-            self.action.target()
+            if self.action != Action::Proxy {
+                self.action.target().to_owned()
+            } else if self.target.is_empty() {
+                proxy.to_owned()
+            } else {
+                crate::egress::target_alias(&self.target)
+            }
         )
     }
 }
 
 impl Routing {
     pub fn validate(&mut self) -> Result<()> {
+        if self.fallback != Action::Proxy {
+            self.fallback_target.clear();
+        }
+        if !self.fallback_target.is_empty() && !crate::egress::is_ref(&self.fallback_target) {
+            return Err("默认规则出口无效。");
+        }
         if self.items.len() > MAX_RULES {
             return Err("最多可添加 64 条分流规则。");
         }
@@ -205,7 +229,7 @@ impl Routing {
                 .any(|r| r.kind == "GEOSITE" && r.value == "cn" && r.action == Action::Direct)
     }
     pub fn compile_rules(&self, proxy: &str) -> Vec<String> {
-        let mut rules: Vec<_> = self.enabled().map(Item::compile).collect();
+        let mut rules: Vec<_> = self.enabled().map(|item| item.compile(proxy)).collect();
         // Use a pinned outbound for global mode. Mihomo's own GLOBAL group
         // can default to DIRECT, which would silently defeat the selection.
         let fallback = if self.active() {
@@ -213,14 +237,16 @@ impl Routing {
         } else {
             Action::Proxy
         };
-        rules.push(format!("MATCH,{}", fallback.target()));
+        let target = if fallback != Action::Proxy {
+            fallback.target().to_owned()
+        } else if self.active() && !self.fallback_target.is_empty() {
+            crate::egress::target_alias(&self.fallback_target)
+        } else {
+            proxy.into()
+        };
+        rules.push(format!("MATCH,{target}"));
         if fallback == Action::Proxy {
-            rules.push("MATCH,REJECT".to_owned());
-        }
-        if proxy != "PhoneProxy" {
-            for rule in &mut rules {
-                *rule = rule.replace(",PhoneProxy", &format!(",{proxy}"));
-            }
+            rules.push("MATCH,REJECT".into());
         }
         rules
     }
@@ -279,7 +305,10 @@ pub struct Decision {
 
 impl Routing {
     pub fn decision(&self, rule: &str, value: &str, target: &str) -> Option<Decision> {
-        let target = if target.starts_with("PP_") || target.starts_with("PhoneProxy[PP_") {
+        let target = if target.starts_with("PP_")
+            || target.starts_with("PPG_")
+            || target.starts_with("PhoneProxy[PP_")
+        {
             "PhoneProxy"
         } else {
             target

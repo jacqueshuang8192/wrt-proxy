@@ -40,7 +40,15 @@ pub struct Selection {
     pub index: usize,
 }
 #[derive(Serialize, Deserialize)]
+struct Removed {
+    index: usize,
+    key: String,
+    node: Value,
+}
+#[derive(Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trash: Vec<Removed>,
     pub keys: Vec<String>,
     source: Source,
     token: String,
@@ -286,6 +294,7 @@ impl Catalog {
         }
         let count = nodes.len();
         Ok(Self {
+            trash: vec![],
             keys: (0..count)
                 .map(|_| random_id())
                 .collect::<Result<Vec<_>>>()?,
@@ -314,7 +323,81 @@ impl Catalog {
                 })
             })
             .collect();
-        json!({"ok":true,"source":self.source.public(),"token":self.token,"nodes":nodes,"skipped":self.skipped})
+        json!({"ok":true,"source":self.source.public(),"token":self.token,"nodes":nodes,"skipped":self.skipped,"removed":self.trash.len()})
+    }
+
+    // Move entries out of the usable catalog without throwing away credentials.
+    // Running configuration and persistent references always win over tests.
+    fn partition(&mut self, removed: &std::collections::BTreeSet<String>) {
+        for i in (0..self.keys.len()).rev() {
+            if removed.contains(&self.keys[i]) {
+                self.trash.push(Removed {
+                    index: i,
+                    key: self.keys.remove(i),
+                    node: self.nodes.remove(i),
+                });
+            }
+        }
+        self.source.count = self.nodes.len();
+    }
+    fn restore(&mut self) {
+        while let Some(entry) = self.trash.pop() {
+            let pos = entry.index.min(self.nodes.len());
+            self.nodes.insert(pos, entry.node);
+            self.keys.insert(pos, entry.key);
+        }
+        self.source.count = self.nodes.len();
+    }
+    fn protected(&self, i: usize, c: &Config) -> bool {
+        let id = &self.keys[i];
+        c.primary_id.as_ref() == Some(id)
+            || c.node.as_ref() == Some(&self.nodes[i])
+            || c.snapshots.contains_key(id)
+    }
+    fn cleanup(
+        &mut self,
+        c: &Config,
+        batch: &str,
+        skip: &[String],
+        tests: &Value,
+        ts: u64,
+    ) -> Result<usize> {
+        if !valid_id(batch) {
+            return Err("请先完成本轮双站复测。");
+        }
+        let mut remove = std::collections::BTreeSet::new();
+        let mut healthy = false;
+        for (i, id) in self.keys.iter().enumerate() {
+            let t = &tests[id];
+            let Some(time) = t["time"].as_u64() else {
+                continue;
+            };
+            if t["batch"] != batch
+                || t["verified"] != true
+                || t["attempts"] != 2
+                || t["version"] != self.token
+                || time > ts
+                || ts - time > 7200
+            {
+                continue;
+            }
+            if t["alive"] == true {
+                healthy = true;
+                continue;
+            }
+            if t["alive"] == false
+                && t["passed"] == 0
+                && !self.protected(i, c)
+                && !skip.contains(id)
+            {
+                remove.insert(id.clone());
+            }
+        }
+        if !healthy {
+            return Err("没有节点通过本轮复测，可能是网络异常。未清理任何节点。");
+        }
+        self.partition(&remove);
+        Ok(remove.len())
     }
 
     fn replace_metadata(&mut self, old: &Self) {
@@ -334,6 +417,19 @@ impl Catalog {
                 self.keys[i].clone_from(&old.keys[j]);
             }
         }
+        let mut exclude = std::collections::BTreeSet::new();
+        for old in &old.trash {
+            if let Some((i, _)) = self
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(i, n)| *n == &old.node && !exclude.contains(&self.keys[*i]))
+            {
+                self.keys[i].clone_from(&old.key);
+                exclude.insert(old.key.clone());
+            }
+        }
+        self.partition(&exclude);
     }
 }
 
@@ -370,7 +466,8 @@ fn load_catalog(dir: &Path, id: &str) -> Result<Catalog> {
         || c.nodes.is_empty()
         || c.nodes.len() != c.keys.len()
         || c.keys.iter().any(|k| !valid_id(k))
-        || c.nodes.len() > 512
+        || c.nodes.len() + c.trash.len() > 512
+        || c.trash.iter().any(|e| !valid_id(&e.key))
     {
         return Err(READ_ERR);
     }
@@ -468,6 +565,13 @@ pub fn nodes(raw: &str) -> Result<Value> {
         .as_ref()
         .and_then(|n| c.nodes.iter().position(|v| v == n))
         .map(|i| &c.keys[i]));
+    reply["protected"] = json!(c
+        .keys
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| c.protected(*i, &active))
+        .map(|(_, id)| id)
+        .collect::<Vec<_>>());
     reply["tests"] = crate::bench::history(&c.keys);
     Ok(reply)
 }
@@ -482,6 +586,31 @@ pub fn manage(raw: &str) -> Result<Value> {
         return Err(EXPIRED);
     }
     match form["op"].as_str() {
+        Some("prune") | Some("restore") => {
+            let count = if form["op"] == "restore" {
+                let n = c.trash.len();
+                c.restore();
+                n
+            } else {
+                let skip: Vec<String> =
+                    serde_json::from_str(form["skip"].as_str().unwrap_or("[]")).map_err(|_| BAD)?;
+                let tests = crate::bench::history(&c.keys);
+                c.cleanup(
+                    &sys::load()?,
+                    form["batch"].as_str().unwrap_or_default(),
+                    &skip,
+                    &tests,
+                    now(),
+                )?
+            };
+            if count > 0 {
+                c.token = random_id()?;
+                save_catalog(dir, &c)?;
+            }
+            return Ok(
+                json!({"ok":true,"changed":count,"removed":c.trash.len(),"remaining":c.nodes.len()}),
+            );
+        }
         Some("rename") => {
             let name = form["label"].as_str().unwrap_or("").trim();
             if name.chars().any(char::is_control)
@@ -549,6 +678,9 @@ pub fn pull(raw: &str) -> Result<Value> {
     if let Some(prev) = existing {
         c.replace_metadata(&prev);
     }
+    if c.nodes.is_empty() {
+        return Err("更新结果中没有可用的未清理节点，已保留原列表。");
+    }
     sys::private_dir(Path::new("/etc/phoneproxy"))?;
     save_catalog(dir, &c)?;
     let mut result = c.response();
@@ -598,6 +730,54 @@ pub fn resolve(next: &mut Config, old: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cleanup_uses_real_current_tests_and_preserves_referenced_nodes() {
+        let url = "https://example.test/list";
+        let raw = (0..7)
+            .map(|i| {
+                format!(
+                    "  - {{name: test-{i}, type: http, server: test.example, port: {}}}",
+                    8100 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = format!("proxies:\n{raw}");
+        let mut feed = Catalog::parse(url.into(), &raw, random_id().unwrap()).unwrap();
+        let batch = random_id().unwrap();
+        let original = feed.keys.clone();
+        let mut config = Config {
+            primary_id: Some(original[0].clone()),
+            node: Some(feed.nodes[0].clone()),
+            ..Default::default()
+        };
+        config
+            .snapshots
+            .insert(original[1].clone(), feed.nodes[1].clone());
+        let mut history = json!({});
+        for id in &original {
+            history[id] = json!({"time":10000,"batch":batch,"version":feed.token,"attempts":2,"verified":true,"alive":false,"passed":0});
+        }
+        assert!(feed.cleanup(&config, &batch, &[], &history, 10000).is_err());
+        assert_eq!(feed.keys, original);
+        history[&original[6]]["alive"] = json!(true);
+        history[&original[6]]["passed"] = json!(1);
+        history[&original[4]]["time"] = json!(1);
+        history[&original[5]]["version"] = json!("old");
+        let draft = vec![original[3].clone()];
+        assert_eq!(
+            feed.cleanup(&config, &batch, &draft, &history, 10000),
+            Ok(1)
+        );
+        assert!(!feed.keys.contains(&original[2]));
+        assert_eq!(feed.trash.len(), 1);
+        let mut refreshed = Catalog::parse(url.into(), &raw, random_id().unwrap()).unwrap();
+        refreshed.replace_metadata(&feed);
+        assert_eq!(refreshed.keys, feed.keys);
+        refreshed.restore();
+        assert_eq!(refreshed.keys, original);
+        assert_eq!(refreshed.source.count, 7);
+    }
     #[test]
     fn saved_feed_survives_age_reorder_and_failed_replacement() {
         use std::os::unix::fs::PermissionsExt;

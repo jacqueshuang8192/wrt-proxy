@@ -61,13 +61,13 @@ def test():
         rpc('subscribe',{'id':source,'allowHttp':True},False)
         assert rpc('nodes',{'id':source})['token'] == feed['token']
         print('PASS  saved feed, HTTP consent, failed refresh preserves the list')
-        def apply(assigned):
+        def apply(assigned, groups=None, routing=None):
             config = rpc('get')['config']
             for key in ['node','subscription','savedNodes','primaryId']:
                 config.pop(key,None)
             config.update(mode='subscription',enabled=True,udp='block',dns='router',protect=True,
-                          macs=[MAC_A,MAC_B],routing={'mode':'rule'},selection={'token':feed['token'],'index':0},
-                          egress={'strategy':'single','assignments':assigned})
+                          macs=[MAC_A,MAC_B],routing=routing or {'mode':'rule'},selection={'token':feed['token'],'index':0},
+                          egress={'strategy':'single','assignments':assigned,'groups':groups or []})
             return rpc('save',{'config':json.dumps(config)})
         apply({MAC_B:feed['nodes'][1]['id']})
         cmd = '/tmp/peer tcp 198.51.100.2:8080'
@@ -81,6 +81,22 @@ def test():
         assert apply({MAC_B:feed['nodes'][0]['id']})['applied']=='hot'
         assert run(B,cmd).startswith('HTTP ')
         assert core==run(GATEWAY,'cat /var/run/phoneproxy/pid')
+        group = dict(id='group-'+'a'*24,name='Lab group',strategy='single',
+                     interval=120,tolerance=80,members=[feed['nodes'][1]['id']])
+        rule = dict(kind='DOMAIN-SUFFIX',value='test.example',action='proxy',
+                    target=feed['nodes'][0]['id'])
+        assert apply({MAC_B:group['id']},[group],dict(mode='rule',items=[rule]))['applied']=='hot'
+        assert run(B,cmd).startswith('SOCKS5 ')
+        direct_rule = run(B, "printf 'GET / HTTP/1.1\\r\\nHost: test.example\\r\\nConnection: close\\r\\n\\r\\n' "
+                          "| nc 198.51.100.2 8080 | tail -1")
+        assert direct_rule.startswith('HTTP ')
+        time.sleep(2.5)
+        live = rpc('traffic')
+        assert live['devices'][MAC_B]['down'] > 0
+        assert {r['name'] for r in live['nodes']} >= {'Lab-HTTP','Lab-SOCKS'}
+        rpc('clear')
+        assert rpc('traffic')['total']['down'] >= live['total']['down']
+        print('PASS  named group, site priority and independent traffic counters')
         rpc('disable')
         assert rpc('nodes',{'id':source})['token']==feed['token']
         print('PASS  live reassignment with stable core PID, saved nodes available after stop')

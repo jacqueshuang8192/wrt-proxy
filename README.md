@@ -1,12 +1,12 @@
-# 手机代理 · luci-app-phoneproxy 1.5.0
+# 手机代理 · luci-app-phoneproxy 1.6.0
 
-在 OpenWrt 上按 MAC 选择手机。可以让多台设备共用一组出口，也可以单独给某台手机固定节点。未选设备沿用原来的网络，手机不需要安装客户端。
+在 OpenWrt 上按 MAC 选择手机。给不同设备绑定节点或代理组，也可为某个网站设置独立出口。未选设备沿用原来的网络，手机不需要安装客户端。
 
-**1.5.0** 支持持久订阅库、单个与批量测速、故障切换、三种负载均衡、每台设备独立出口、离线规则测试和配置热更新。GeoSite / GeoIP 规则与节点选择相互独立。
+**1.6.0** 新增双站复测与可撤销清理、自定义代理组、按设备和网站选择代理组、低延迟自动择优、深度测速、独立流量统计和节点切换记录。升级会沿用已有节点、设备、分流规则与默认策略，不会自动清理或拉取订阅。
 
-![出口策略和设备独立出口](docs/luci-egress.png)
+![流量监控与节点切换](docs/luci-traffic.png)
 
-[订阅测速](docs/luci-library.png) · [手机端指定节点](docs/luci-assignments.png) · [实际节点日志](docs/luci-egress-log.png) · [规则测试](docs/luci-preview.png)
+[清理与恢复](docs/luci-cleanup.png) · [代理组](docs/luci-groups.png) · [手机端建组](docs/luci-group-editor.png) · [指定网站出口](docs/luci-destination.png) · [设备独立出口](docs/luci-assignments.png)
 
 路由器上的 Rust 原生程序负责设备发现、策略校验、规则生成、配置保存和 Mihomo 进程管理。浏览器里的 Rust WebAssembly 模块处理 YAML、JSON、代理地址和 MAC 地址。LuCI 保留浏览器端 JavaScript 和 CSS，网络转发继续使用 Mihomo。项目构建及路由器运行均不需要 Node.js 或 npm。
 
@@ -24,13 +24,13 @@
 
 | 管理器 | ARM64 完整版 | ARM64 已有 Mihomo |
 |---|---|---|
-| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.5.0-r1.apk` | `luci-app-phoneproxy-lite-1.5.0-r1.apk` |
-| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.5.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.5.0-r1_all.ipk` |
+| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.6.0-r1.apk` | `luci-app-phoneproxy-lite-1.6.0-r1.apk` |
+| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.6.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.6.0-r1_all.ipk` |
 
 - ZWRT 可能定制了软件包管理器。先在路由器 SSH 终端执行 `command -v apk || command -v opkg` 和 `uname -m`。显示 apk 和 aarch64 时，可选第一行的 ARM64 完整版。
 - [GitHub Actions 配置](.github/workflows/openwrt.yml)和[构建操作说明](docs/GitHub-Actions.md)均随源码提供。若只有源码，先运行工作流生成安装包。Mac 安装脚本需要离线 ZIP 内的 `dist` 目录。
-- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.4.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
-- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.5.0"`。
+- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.5.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
+- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.6.0"`。
 
 ## 在 Mac 上安装
 
@@ -65,7 +65,7 @@ sh ./安装手机代理.command 192.168.1.1 22
 | 规则代理 | 按列表从上到下匹配第一条启用的条件，选择直连、代理节点或拒绝。未命中时可以单独设置默认处理方式。 |
 
 1. 打开「分流规则」，选择「规则代理」。预设顺序为 `GEOSITE,cn,DIRECT`、`GEOIP,CN,DIRECT,no-resolve`，最后未命中走所选节点。
-2. 点击「添加规则」。GeoSite 可按域名分类搜索，例如 `google`、`github`。GeoIP 可按国家、地区或分类代码搜索，例如 `CN`、`JP`、`US`。也可以选择完整域名、域名后缀、关键词、IPv4 / IPv6 网段、目标端口、TCP 或 UDP。输入网段时请用网络地址和前缀长度。
+2. 点击「添加规则」。若处理方式选为代理，可在「指定出口」中选择节点或自定义组。GeoSite 可按域名分类搜索，例如 `google`、`github`。GeoIP 可按国家、地区或分类代码搜索，例如 `CN`、`JP`、`US`。也可以选择完整域名、域名后缀、关键词、IPv4 / IPv6 网段、目标端口、TCP 或 UDP。输入网段时请用网络地址和前缀长度。
 3. 新规则加到顶部。使用上下箭头调整优先级，开关临时停用，铅笔编辑，垃圾桶删除。最多 64 条，重复的已启用条件会被拒绝。点击「恢复大陆直连」并确认可重置草稿。点击「保存并应用」后才会影响流量。
 4. 页面显示内核自本次启动以来的命中次数，包含内核自身处理的连接。「连接日志」可按出口筛选，查看具体设备的直连、代理、拒绝或待确认结果和实际回传量。`MATCH` 表示默认出口。命中次数不等于成功次数。
 5. 「网络设置」里的 UDP 处理优先。设为阻止或直连时，普通公网 UDP 不进入规则匹配。需按规则处理 UDP 时，请选择通过节点转发并使用支持 UDP 的节点和系统内核。断线保护不禁止运行中明确设为直连的分流规则。
@@ -102,10 +102,25 @@ sh ./安装手机代理.command 192.168.1.1 22
 1. 进入「节点与订阅 → 订阅」，粘贴公网链接并点击「拉取并保存」。添加第二个来源请点「添加订阅」。推荐 HTTPS。HTTP 地址会明文传输凭据和节点内容，每次联网更新都需要单独确认。内网地址、环回地址和从 HTTPS 降级到 HTTP 的重定向会被拒绝。
 2. 拉取成功即把解析出的节点和来源保存在路由器的私有目录，无需先选主节点。刷新、停用、重启和切换到手动节点后仍可使用本地列表。旧版只持久保存了一个节点的用户，请先在新版手动更新一次。界面不会回显完整订阅链接或节点密码。
 3. 在来源下拉框切换列表，支持改备注、删除未使用的订阅、按名称或协议筛选、按延迟或速度排序。「更新订阅」会替换对应列表，失败会保留上次的可用内容。更换节点参数后，已生效的出口继续使用旧快照，需明确选择并应用新的版本。
-4. 每个节点可单独测速，也可以点击「全部测速」或「测速筛选结果」。一次测试一个节点，先通过节点请求 Cloudflare 的 HTTPS 204 地址，成功后再检测公网出口并下载 256 KiB 样本。显示的 Mbps 包含握手等耗时，适合横向比较。测速只操作回环临时实例，不切换设备流量。测量结果保留在内存，重启后需重新测速。关闭页面会停止继续排队。
+4. 单个节点可点「测速」，也可用「全部测速」或「测速筛选结果」。快速检测只检查 HTTPS 可用性和耗时。标准测速使用 256 KiB 样本。深度测速重复检测并显示耗时中位数、波动范围和 1 MiB 下载速度。测速在临时回环实例中串行执行，不替换当前出口。结果保存在内存里，重启后需重新测量。样本速度包含握手耗时，仅适合横向比较。
 5. 最多保存 8 个订阅，每个来源上限 2 MiB 和 512 个可用节点。支持 Clash / Mihomo YAML、JSON、常见 Base64 和多行节点 URI。未识别的格式可能被略过。仅包含远程引用的配置需先展开。下载依赖路由器上的 curl，HTTPS 需要可用的 CA 证书。
 
 [桌面节点库](docs/luci-library.png) · [手机端测速](docs/luci-library-mobile.png)
+
+### 一键清理不可用节点
+
+在「节点与订阅 → 订阅」选择一个来源，点击「清理不可用节点」。这会复测**当前订阅的全部节点**，不受搜索过滤影响。两个检测站点为 Cloudflare 和 Google 的 HTTPS 204 地址。只检测连通性，不下载测速样本，不请求订阅服务器。
+
+- 只有本轮两个站点均失败、没有被引用的节点才会移到本地回收站。主节点、默认组成员、设备绑定、代理组和网站规则引用均受保护，当前页面的未保存选择也会跳过。
+- 整批没有节点通过、操作被取消、订阅版本已变化或测试未完成时不会清理。网络干扰会影响判断，两个站点都失败不能证明节点永久不可用。
+- 「恢复已清理」会恢复当前来源回收站中的所有节点。恢复和清理独立于底部的「保存并应用」，不会重启代理。回收站随本地订阅持久保存。重新拉取时，服务器继续提供且内容完全相同的已清理节点保留在回收站，已撤下的节点随新版本消失，参数有变的节点作为新项目出现。
+
+### 自定义代理组与出口优先级
+
+1. 打开「代理组 → 新增代理组」，填写组名，选择单节点、故障切换、自动择优或负载均衡。可搜索并从不同订阅勾选节点，使用上下箭头排序。单节点组选择一个成员，其他组选择 2–16 个。最多 16 个自定义组，全部策略、设备与规则合计最多引用 64 个独立订阅节点。
+2. 在「出口策略 → 设备独立出口」给手机指定某个组。或在「分流规则 → 添加规则」选中 GeoSite、GeoIP、域名等条件，在代理处理方式下指定分组或固定节点。未命中规则的默认动作也可单独选择出口。
+3. 按「保存并应用」后生效。组名可以修改。删除前请先解除设备和规则引用。未被实际引用的自定义组不会启动后台探测，停用规则仍保留节点引用。
+4. 先执行网桥、MAC、局域网例外、DNS 和 UDP 处理。规则模式下按优先级匹配，直连与拒绝照常执行。需代理时优先使用规则明确指定的出口，其次是设备绑定，最后跟随默认出口。全局模式跳过网站规则，设备绑定仍生效。
 
 ### 出口策略与独立节点
 
@@ -113,7 +128,8 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 | 模式 | 处理方式 |
 |---|---|
-| 单节点 | 只使用主节点。 |
+| 单节点 | 只使用指定的节点。 |
+| 自动择优 | 通过 Mihomo 的 [URL Test](https://wiki.metacubex.one/config/proxy-groups/url-test/) 定时比较可用节点的 HTTPS 耗时。默认切换阈值为 80 毫秒，减少延迟小幅变化造成的频繁切换。初次加载需等待健康检查完成。 |
 | 故障切换 | 由 Mihomo 定时检查可用性，按组内顺序选择第一个正常节点。主节点恢复并通过检查后，新连接优先用它。 |
 | 负载均衡 · 按目标固定 | 使用一致性哈希，让同一目标尽可能落在同一成员。 |
 | 负载均衡 · 轮询 | 按新连接依次分配不同节点，访问同一网站的公网 IP 可能变化。 |
@@ -121,9 +137,17 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 负载均衡分配的是不同连接，不会把单条下载合并成多条线路。健康检查有检测间隔，已有连接不会自动迁移，所有节点都不可用时不会自动改走直连。详见 [Mihomo 负载均衡](https://wiki.metacubex.one/config/proxy-groups/load-balance/) 和 [故障切换](https://wiki.metacubex.one/config/proxy-groups/fallback/)。
 
-- 「出口策略 → 设备独立出口」可给每个已选 MAC 选择「跟随默认」或一个固定节点。固定节点只改变需代理的 TCP 和受管 UDP，仍然遵守直连、拒绝和 UDP 处理选项。固定节点不可用时不会自行切换到默认组。代理 DNS 由共享的 Mihomo 实例处理，不按固定节点分开。
+- 「出口策略 → 设备独立出口」可给每个已选 MAC 选择「跟随默认」、自定义组或一个固定节点。固定节点只改变需代理的 TCP 和受管 UDP，仍然遵守直连、拒绝和 UDP 处理选项。固定节点不可用时不会自行切换到默认组。代理 DNS 由共享的 Mihomo 实例处理，不按固定节点分开。
 - 「分流规则 → 规则测试」可选择设备并输入域名、可选的解析 IP、端口和协议。预览以规则草稿和已保存的网络设置计算，不会向目标发出请求。未填 IP 时跳过 IP 类规则。实际命中和真实使用的节点以「连接日志」为准。
 - 只改主节点、策略、规则或已有独立出口的节点时，优先通过私有 Unix 套接字热更新。新增独立入口、切换设备、UDP、DNS 或保护选项等需要重建监听或防火墙时，服务会短暂重启。预检失败保留旧配置，启动失败尝试回滚。
+
+### 实时流量监控
+
+打开「流量监控」查看实时上下行速率、累计字节数、按设备和出口分组的明细，以及故障切换和自动择优的切换记录。图表保留最近 30 个样本，通常每 2 秒采样一次。组内变化约每 6 秒观察一次，最多保留 50 条记录。负载均衡逐连接的分配请查看「连接日志」。
+
+统计独立于最近 120 条连接，清空日志或热更新不会清除累积量。统计只在内存中保留至代理服务重启。范围是插件接管的 TCP 及采样到的 UDP，包含规则直连，不包含普通 DNS、协议开销或未选设备。极短 UDP 连接和采样间隔内的短暂切换可能被漏掉。不要将计量结果当作服务商账单。
+
+[按出口统计](docs/luci-traffic-nodes.png) · [手机端监控](docs/luci-traffic-mobile.png)
 
 ### 代理类型
 
@@ -166,18 +190,18 @@ sh ./安装手机代理.command 192.168.1.1 22
 已使用本地密钥签名且路由器已信任对应公钥时，直接在 LuCI 上传签名 APK，或在路由器使用以下命令。所有 APK 均须先核对来源和校验值。[本地签名说明](docs/GitHub-Actions.md)列出了密钥和验证流程。
 
 ```sh
-apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.5.0-r1.apk
-apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.5.0-r1.apk
+apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.6.0-r1.apk
+apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.6.0-r1.apk
 ```
 
 未签名的 GitHub 构建请按以下方法安装。在路由器执行 `command -v apk` 和 `command -v opkg` 确定包管理器。任选一个适用版本，在电脑上对照同一构建的 `SHA256SUMS` 校验，将该文件传到路由器 `/tmp/`。下面使用 GitHub 下载的完整版文件名。精简版请将 `arm64` 替换为 `lite`，从 Mac 离线包的 `dist/arm64/` 或 `dist/lite/` 手动取包时请使用实际文件名。在路由器 SSH 终端按包格式选择一条命令。优先使用 Mac 脚本，部分 LuCI 软件安装页面会拒绝本地未签名包。
 
 ```sh
 # APK
-apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.5.0-r1.apk
+apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.6.0-r1.apk
 
 # IPK
-opkg install /tmp/luci-app-phoneproxy-arm64_1.5.0-r1_all.ipk
+opkg install /tmp/luci-app-phoneproxy-arm64_1.6.0-r1_all.ipk
 ```
 
 手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。插件依赖 LuCI、firewall4、rpcd，以及 ubus、nft、ip、df 等系统命令。固件原有的 LuCI 和 firewall4 可能仍自行依赖 ucode，请保留这些系统组件。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**

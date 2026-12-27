@@ -26,14 +26,14 @@ const names = {
 	GEOSITE:{cn:'中国大陆', 'geolocation-!cn':'非中国大陆站点','category-ads-all':'广告与跟踪',google:'Google',apple:'Apple',openai:'OpenAI',github:'GitHub'},
 	GEOIP:{CN:'中国大陆',HK:'中国香港',TW:'中国台湾',MO:'中国澳门',US:'美国',JP:'日本',SG:'新加坡',KR:'韩国',DE:'德国',GB:'英国',AU:'澳大利亚',CA:'加拿大',FR:'法国',RU:'俄罗斯',IN:'印度',NL:'荷兰'}
 };
-const defaults = () => ({mode:'rule',fallback:'proxy',cnDns:true,items:[
+const defaults = () => ({mode:'rule',fallback:'proxy',fallbackTarget:'',cnDns:true,items:[
 	{kind:'GEOSITE',value:'cn',action:'direct',enabled:true},
 	{kind:'GEOIP',value:'CN',action:'direct',enabled:true}
 ]});
 function clone(policy) {
 	const source = policy || {...defaults(),mode:'global'};
-	return {mode:source.mode,fallback:source.fallback,cnDns:source.cnDns,
-		items:source.items.map(({kind,value,action,enabled})=>({kind,value,action,enabled}))};
+	return {mode:source.mode,fallback:source.fallback,fallbackTarget:source.fallbackTarget||'',cnDns:source.cnDns,
+		items:source.items.map(({kind,value,action,enabled,target})=>({kind,value,action,enabled,target:target||''}))};
 }
 const groupName = (kind,v) => names[kind]?.[v] ? v+' · '+names[kind][v] : v;
 
@@ -76,10 +76,14 @@ return baseclass.extend({
 			['顺序','匹配条件','处理方式','命中','启用','操作'].map(name=>el('span','',name)));
 		const fallback=select('rule-fallback',targets,'proxy');
 		fallback.setAttribute('aria-label','未命中时的处理方式');
+		const fallbackTarget=select('rule-fallback-target',[['','跟随设备出口']],'');
+		fallbackTarget.setAttribute('aria-label','未命中时的代理出口');
+		let optionsKey='';
 		const fallbackCount=el('span','pp-muted');
-		const last=el('div','pp-rule-default',[icon('route'),el('div','',[el('strong','','未命中时'),fallbackCount]),fallback]);
-		styleControl(fallback,null);
-		fallback.onchange=()=>{draft.fallback=fallback.value;changed();};
+		const last=el('div','pp-rule-default',[icon('route'),el('div','',[el('strong','','未命中时'),fallbackCount]),el('div','pp-default-selects',[fallback,fallbackTarget])]);
+		styleControl(fallback,null);styleControl(fallbackTarget,null);
+		fallbackTarget.onchange=()=>{draft.fallbackTarget=fallbackTarget.value;changed();};
+		fallback.onchange=()=>{draft.fallback=fallback.value;if(fallback.value!=='proxy')draft.fallbackTarget='';changed();};
 		const ruleCard=el('section','pp-section pp-rule-card',[
 			el('div','pp-section-head',[el('div','pp-row',[el('h3','','分流顺序'),count]),el('div','pp-row pp-rule-actions',[preset,add])]),
 			caption,tableHead,list,last
@@ -105,6 +109,15 @@ return baseclass.extend({
 			return draft.mode==='rule'&&draft.items.some(row=>row.enabled&&row.kind==='GEOSITE'&&row.value==='cn'&&row.action==='direct');
 		}
 		function sync(){
+			const signature=JSON.stringify(h.exits.selectionOptions());
+			if(optionsKey!==signature){
+				optionsKey=signature;
+				fallbackTarget.replaceChildren(new Option('跟随设备出口',''));
+				h.exits.addChoices(fallbackTarget);
+				fallbackTarget.value=draft.fallbackTarget||'';
+				for(const node of list.querySelectorAll('[data-exit]'))node.textContent=h.exits.targetName(node.dataset.exit);
+			}
+			fallbackTarget.parentElement.hidden=draft.fallback!=='proxy';
 			const selected=h.selected(),dns=h.dns(),udp=h.udp();
 			const key=JSON.stringify([selected,dns,udp,hasCn(),draft.cnDns,draft.mode]);
 			if(scopeKey===key)return;
@@ -144,6 +157,7 @@ return baseclass.extend({
 			count.textContent=draft.items.filter(x=>x.enabled).length+' / '+draft.items.length+' 条启用';
 			add.disabled=draft.items.length>=(geo?.maxRules||64);
 			fallback.value=draft.fallback;
+			fallbackTarget.value=draft.fallbackTarget||'';
 			cnDns.box.checked=draft.cnDns;
 			caption.textContent=dirty()?'应用修改后，命中次数将重新统计。':'从上到下依次匹配，命中后不再继续。计数从本次启动开始。';
 			list.replaceChildren();
@@ -173,12 +187,14 @@ return baseclass.extend({
 				const remove=action('删除','trash',()=>confirmDialog('删除这条规则？',item.kind+' · '+item.value+'，保存后不再使用。','删除规则',()=>{
 					draft.items.splice(i,1);changed();
 				}));
-				const decision=el('span','pp-rule-badge',label(targets,item.action));
+				const decision=el('span','pp-rule-badge',item.target?.startsWith('group-')?'代理组':label(targets,item.action));
 				decision.dataset.action=item.action;
+				const selectedExit=el('span','pp-rule-outlet',h.exits.targetName(item.target));
+				selectedExit.dataset.exit=item.target||'';selectedExit.hidden=item.action!=='proxy';
 				const details=el('div','pp-condition',[
 					el('strong','',groupName(item.kind,item.value)),el('span','pp-muted',label(kinds,item.kind))
 				]);
-				const row=el('div','pp-rule-row',[el('span','pp-rule-pos',String(i+1)),details,decision,
+				const row=el('div','pp-rule-row',[el('span','pp-rule-pos',String(i+1)),details,el('div','pp-condition pp-rule-choice',[decision,selectedExit]),
 					el('span','pp-rule-hits',[el('span','pp-hit-value','—')]),toggle.label,el('div','pp-rule-ops',[up,down,edit,remove])]);
 				row.dataset.enabled=String(item.enabled);
 				list.append(row);
@@ -213,6 +229,10 @@ return baseclass.extend({
 			const d=dialog(existing?'编辑规则':'添加规则');
 			const kind=select('rule-kind',kinds,existing?.kind||'DOMAIN-SUFFIX');
 			const target=select('rule-target',targets,existing?.action||'proxy');
+			const outlet=select('rule-outlet',[['','跟随设备出口']],'');
+			h.exits.addChoices(outlet);outlet.value=existing?.target||'';
+			const destination=field('指定出口',outlet,'指定节点或代理组时，本条规则优先于设备出口。');
+			target.onchange=()=>{destination.hidden=target.value!=='proxy';};target.onchange();
 			const enabled=makeToggle('启用规则',existing?.enabled??true);
 			const match=el('div','pp-rule-match');
 			const message=el('div','pp-field-error');
@@ -274,16 +294,16 @@ return baseclass.extend({
 					value=String(Number(value));
 				}
 				if(key.startsWith('IP-CIDR')&&!/^[\da-f:.]+\/\d{1,3}$/i.test(value))return error('请填写网络地址及前缀长度。');
-				const next={kind:key,value,action:target.value,enabled:enabled.box.checked};
+				const next={kind:key,value,action:target.value,enabled:enabled.box.checked,target:target.value==='proxy'?outlet.value:''};
 				if(next.enabled&&duplicate(index,next))return error('已有相同的启用条件，请编辑原规则。');
 				if(existing)draft.items[index]=next;
 				else draft.items.unshift(next);
 				d.close();changed();
 			});
 			d.append(el('p','pp-muted',existing?'修改后保留在原来的位置。':'新规则排在最前面，优先于已有规则。'),
-				field('规则类型',kind),match,field('处理方式',target),enabled.label,message,
+				field('规则类型',kind),match,field('处理方式',target),destination,enabled.label,message,
 				el('div','pp-row',[button('取消','pp-secondary',()=>d.close()),confirm]));
-			styleControl(kind,null);styleControl(target,null);
+			styleControl(kind,null);styleControl(target,null);styleControl(outlet,'node');
 			kind.onchange=renderInput;
 			d.oninput=()=>{message.textContent='';};
 			renderInput();

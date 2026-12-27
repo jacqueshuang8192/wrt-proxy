@@ -266,7 +266,7 @@ return baseclass.extend({
 				el('span','pp-detail',[route,e.rule?' · '+e.rule:''])]);
 			const detail=el('span','pp-log-who',[el('strong','',name),el('span','',name===e.source?e.mac:e.source)]);
 			detail.title=e.mac;
-			if(e.route==='proxy'&&e.node)address.append(el('span','pp-detail pp-used-node',e.node));
+			if(e.route==='proxy'&&e.node)address.append(el('span','pp-detail pp-used-node',e.group?e.group+' → '+e.node:e.node));
 			const state=el('span','pp-outcome-text pp-'+verdict(e),verdictText[e.state]||'待确认');
 			const verdictCell=el('span','pp-log-verdict',[state]);
 			if(verdict(e)!=='ok')verdictCell.append(el('span','pp-detail',e.detail));

@@ -169,6 +169,10 @@ class Guest:
             changed = json.loads(self.run('ubus -t 35 call phoneproxy save ' + shlex.quote(payload)))
             if changed.get('applied') != 'hot' or pid != self.run('cat /var/run/phoneproxy/pid'):
                 raise RuntimeError('Hot reload failed or unexpectedly changed the core PID')
+            usage = json.loads(self.run('ubus call phoneproxy traffic'))
+            if (not usage.get('ok') or usage['total']['down'] != 0
+                    or '02:00:00:00:01:07' not in usage['devices']):
+                raise RuntimeError('Per-device traffic counters did not initialize')
             for method in ['activity','clear']:
                 journal = json.loads(self.run('ubus call phoneproxy ' + method))
                 if not journal.get('ok') or journal.get('entries') != []:

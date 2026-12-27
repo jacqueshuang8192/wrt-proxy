@@ -7,6 +7,7 @@
 'require phoneproxy.admin as admin';
 'require phoneproxy.routing as routing';
 'require phoneproxy.outlets as outlets';
+'require phoneproxy.traffic as flow';
 
 const call = (method, params = []) => rpc.declare({ object: 'phoneproxy', method, params });
 const getSettings = call('get');
@@ -47,6 +48,7 @@ function select(id, options, value) {
 // The icons and connection graphic are local SVG. Labels and values stay in
 // the DOM, even on machines without external fonts or Internet access.
 const symbols = {
+	chart:'M3 3v18h18M8 15v-4m5 4V6m5 9V9',
 	arrowUp:'M12 20V4m-6 6 6-6 6 6',
 	arrowDown:'M12 4v16m-6-6 6 6 6-6',
 	edit:'M4 16 16 4l4 4L8 20l-5 1 1-5Zm10-10 4 4',
@@ -479,7 +481,7 @@ return view.extend({
 		function subMode(){return mode==='subscription';}
 		const exits=outlets.create({
 			root,el,icon,button,describe,field,input,select,styleControl,makeToggle,notice,readonly,
-			mode:()=>mode,visit:key=>shell.visit(key),busy:()=>busy,changed:updateTransport,busyChanged:()=>showStatus(status),
+			routing:()=>policy?.value()||saved.routing,mode:()=>mode,visit:key=>shell.visit(key),busy:()=>busy,changed:updateTransport,busyChanged:()=>showStatus(status),
 			nodeName:()=>mode==='mihomo'?nodes[Number(pick.value)]?.name||savedNode?.name:
 				subMode()?(saved.mode==='subscription'?saved.node?.name:null):server.value,
 			selected:()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac}),
@@ -656,7 +658,7 @@ return view.extend({
 			el('div','pp-network',[field('入站设备',iface),el('div','',[field('UDP 处理',udp),udpHint]),
 				el('div','',[field('DNS 处理',dns),dnsHint])]),protection]);
 		stack.append(advanced);
-		policy=routing.create({
+		policy=routing.create({exits,
 			el,icon,button,describe,input,field,select,makeToggle,styleControl,readonly,root,notice,
 			visit:key=>shell.visit(key),changed:updateTransport,dns:()=>dns.value,udp:()=>udp.value,
 			selected:()=>[...selected].map(mac=>{
@@ -664,9 +666,9 @@ return view.extend({
 				return d?.name || d?.ip || mac;
 			})
 		},first.geo,saved.routing);
-		settings.append(policy.section,exits.section);
+		settings.append(policy.section,exits.section,exits.groups);
 		const matcher=outlets.matcher({el,icon,input,select,button,field,styleControl,policy:policy.value,
-			selected:()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac}),predicted:exits.predicted});
+			selected:()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac}),predicted:exits.predicted,targetName:exits.targetName});
 		policy.section.append(matcher.box);
 		const brief = el('div','pp-brief');
 		const enable = button('保存并启用','pp-primary',() => apply('enable'));
@@ -750,7 +752,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.5.0')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.6.0')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);exits.status(s);
 			repairNote.hidden=!s.lastRepair;
@@ -886,7 +888,8 @@ return view.extend({
 			[user,'user'],[password,'lock'],[url,'link'],[filterNodes,'search'],[pick,'node'],
 			[iface,'lan'],[udp,null],[dns,null]
 		]) styleControl(control, glyph);
-		shell=admin.create({root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
+		const traffic=flow.create({el,icon,button,clients:()=>inventory.devices||[],visit:(key,mac)=>shell.visit(key,mac)});
+		shell=admin.create({traffic,root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
 			coreNote,footer,actions,error,el,button,describe,icon,readonly,
 			saved:()=>saved,status:()=>status,busy:()=>busy,enable:()=>apply('enable'),
 			extra:n=>actions.querySelector('.pp-controls').prepend(n),clients:()=>[...(inventory.devices||[]),...[...selected].filter(mac=>!inventory.devices?.some(d=>d.mac===mac)).map(mac=>({mac}))],
@@ -912,7 +915,7 @@ return view.extend({
 						if(changed)renderDevices();
 					}
 				}
-				if (!busy && saved.revision === before) {showStatus(s);await tracker.refresh();}
+				if (!busy && saved.revision === before) {showStatus(s);if(root.dataset.view==='traffic')await traffic.refresh();else await tracker.refresh();}
 			} catch { state.textContent = '无法获取运行状态'; state.dataset.state = 'warn'; }
 		}, 3);
 		return shell.host;

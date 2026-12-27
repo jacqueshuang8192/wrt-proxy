@@ -11,9 +11,11 @@ return baseclass.extend({
 		const tree=host.attachShadow({mode:'open'});
 		const navItems=[
 			['home','grid','运行概览','查看所选设备的实际回传和最近连接。'],
+			['traffic','chart','流量监控','查看设备、节点的实时速率和代理组切换记录。'],
 			['devices','devices','设备管理','按 Wi-Fi 地址选择设备。未选中的设备保持原有网络。'],
 			['nodes','node','节点与订阅','拉取订阅、导入配置或手动填写代理。'],
-			['outlets','switchNode','出口策略','设置故障切换、负载均衡和每台设备的独立节点。'],
+			['outlets','switchNode','出口策略','设置默认模式，也可以为每台设备单独选择节点或代理组。'],
+			['groups','panels','代理组','创建可复用的代理组，在设备或网站规则中选择。'],
 			['routing','route','分流规则','为已选设备设置代理模式、匹配条件和出口。'],
 			['logs','pulse','连接日志','查看设备发起的请求、实际收发字节和结果。'],
 			['network','settings','网络设置','设置入站网桥、UDP、DNS 和断线保护。']
@@ -85,7 +87,7 @@ return baseclass.extend({
 		const next=button(['设置节点',icon('arrow')],'pp-secondary',()=>visit('nodes'));
 		const selectedMenu=button([icon('devices'),'管理设备'],'pp-link',()=>visit('devices'));
 		const logs=button(['查看连接日志',icon('arrow')],'pp-link',()=>visit('logs'));
-		const main=el('main','pp-main',[heading,tracker.result,coreNote,tracker.overview,settings,tracker.logView,footer]);
+		const main=el('main','pp-main',[heading,tracker.result,coreNote,tracker.overview,settings,tracker.logView,h.traffic.section,footer]);
 		stack.append(aside);
 		section.append(bar,main);
 		const dialog=E('dialog',{'class':'pp-command','aria-label':'搜索导航'});
@@ -156,7 +158,7 @@ return baseclass.extend({
 			rightControls.hidden=!['home','logs'].includes(page);
 			const rows=[
 				['已选设备',cfg.macs.length+' 台'],
-				['出口策略',({single:'单节点',fallback:'故障切换'}[cfg.egress?.strategy]||'负载均衡')],
+				['出口策略',({single:'单节点',fallback:'故障切换','url-test':'自动择优'}[cfg.egress?.strategy]||'负载均衡')],
 				['代理模式',cfg.routing?.mode==='rule'?'规则代理':'全局代理'],
 				['代理来源',modes[cfg.mode]],
 				['主节点',cfg.node?.name || cfg.node?.server || '未设置'],
@@ -171,7 +173,7 @@ return baseclass.extend({
 				explain.replaceChildren(el('h3','', '已保存的配置'),list,selectedMenu,logs);
 			}
 			next.hidden=page!=='devices';
-			actions.hidden=!(dirty||['network','nodes','devices','routing','outlets'].includes(page));
+			actions.hidden=!(dirty||['network','nodes','devices','routing','outlets','groups'].includes(page));
 			footer.classList.toggle('pp-inactive',actions.hidden);
 			if(page==='devices'&&!next.parentNode)h.extra(next);
 		}
@@ -186,9 +188,12 @@ return baseclass.extend({
 			}
 			tracker.logView.hidden=key!=='logs';
 			tracker.overview.hidden=key!=='home';
-			settings.hidden=key==='home'||key==='logs';
+			settings.hidden=key==='home'||key==='logs'||key==='traffic';
+			h.traffic.section.hidden=key!=='traffic';
+			if(key==='traffic')h.traffic.refresh();
+			h.exits.groups.hidden=key!=='groups';
 			left.hidden=key!=='devices';
-			stack.hidden=key==='devices'||key==='routing'||key==='outlets';
+			stack.hidden=key==='devices'||key==='routing'||key==='outlets'||key==='groups';
 			h.exits.section.hidden=key!=='outlets';
 			h.policy.section.hidden=key!=='routing';
 			right.hidden=key!=='nodes';
@@ -199,7 +204,7 @@ return baseclass.extend({
 			error.hidden=true;
 			section.scrollTop=0;sync();
 		}
-		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.5.0'});
+		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.6.0'});
 		root.append(drawer,curtain,section,dialog);
 		tree.append(css,root);
 		if('showPopover' in host)host.setAttribute('popover','manual');

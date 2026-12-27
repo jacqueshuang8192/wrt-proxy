@@ -222,11 +222,16 @@ async fn observe(listener: UnixListener, book: Journal) {
             let reply = {
                 let Ok(mut b) = book.lock() else { return };
                 match op {
+                    b'T' => {}
                     b'C' => b.clear(),
                     b'R' => {}
                     _ => return,
                 }
-                b.snapshot()
+                if op == b'T' {
+                    b.traffic.snapshot()
+                } else {
+                    b.snapshot()
+                }
             };
             if let Ok(data) = serde_json::to_vec(&reply) {
                 let _ = timeout(Duration::from_secs(1), socket.write_all(&data)).await;
@@ -271,6 +276,13 @@ async fn serve(
                 let selected = c.macs.clone();
                 let _ =
                     tokio::task::spawn_blocking(move || log::sample_udp(&sample, &selected)).await;
+            }
+            if let Ok(mut b) = book.lock() {
+                b.traffic.tick();
+            }
+            if ticks.is_multiple_of(3) {
+                let sample = book.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::traffic::observe(&sample)).await;
             }
             ticks = (ticks + 1) % 30;
             if ticks.is_multiple_of(5) {

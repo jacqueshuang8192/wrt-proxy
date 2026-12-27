@@ -12,6 +12,7 @@ mod relay;
 mod rules;
 mod subscription;
 mod system;
+mod traffic;
 
 use config::Config;
 use serde::Deserialize;
@@ -72,6 +73,7 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
 
 fn rpc(method: &str) -> Result<Value, String> {
     match method {
+        "traffic" => Ok(traffic::read()),
         "activity" => Ok(activity::read(false)),
         "clear" => Ok(activity::read(true)),
         "probe" => Ok(activity::probe(&system::load()?, &system::read_request()?)?),
@@ -103,7 +105,7 @@ fn rpc(method: &str) -> Result<Value, String> {
 }
 
 fn schema() -> Value {
-    json!({"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false,"id":""},"nodes":{"id":""},"manage":{"id":"","op":"","label":"","token":""},"benchmark":{"token":"","index":0},"match":{"target":"","ip":"","port":0,"network":"","mac":"","routing":""},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+    json!({"traffic":{},"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false,"id":""},"nodes":{"id":""},"manage":{"id":"","op":"","label":"","token":"","batch":"","skip":""},"benchmark":{"token":"","index":0,"mode":"","batch":""},"match":{"target":"","ip":"","port":0,"network":"","mac":"","routing":""},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
 }
 
 fn main() -> ExitCode {
@@ -174,13 +176,13 @@ mod tests {
         let acl = &acl["luci-app-phoneproxy"];
         assert_eq!(
             acl["read"],
-            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match"]}})
+            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match","traffic"]}})
         );
         assert_eq!(
             acl["write"],
             json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark"]}})
         );
-        assert_eq!(schema().as_object().unwrap().len(), 13);
+        assert_eq!(schema().as_object().unwrap().len(), 14);
         assert_eq!(schema()["subscribe"]["allowHttp"], false);
     }
     #[test]

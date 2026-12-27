@@ -207,10 +207,14 @@ fn evaluate(req: Request, c: &Config) -> Result<Value> {
             _ => false,
         };
         if hit {
-            return Ok(reply(item.action, &format!("{},{}", item.kind, v), i + 1));
+            let mut result = reply(item.action, &format!("{},{}", item.kind, v), i + 1);
+            result["outlet"] = json!(item.target);
+            return Ok(result);
         }
     }
-    Ok(reply(routing.fallback, "MATCH", 0))
+    let mut result = reply(routing.fallback, "MATCH", 0);
+    result["outlet"] = json!(routing.fallback_target);
+    Ok(result)
 }
 pub fn run(raw: &str) -> Result<Value> {
     let _guard = sys::lock("preview.lock", false)?;
