@@ -3,11 +3,14 @@ mod activity;
 mod bench;
 mod config;
 mod devices;
+mod diagnosis;
+mod dynamic;
 mod egress;
 mod engine;
 mod policy;
 mod ports;
 mod preview;
+mod profiles;
 mod relay;
 mod rules;
 mod subscription;
@@ -25,14 +28,16 @@ struct SaveRequest {
 }
 
 fn parse_save(raw: &str, old: &Config) -> config::Result<Config> {
-    const ERR: &str = "配置不是有效的 JSON 或超过 64 KiB。";
+    const ERR: &str = "配置不是有效的 JSON 或超过 128 KiB。";
     let req: SaveRequest = serde_json::from_str(raw).map_err(|_| ERR)?;
-    if req.config.len() > 65536 {
+    if req.config.len() > 131072 {
         return Err(ERR);
     }
-    serde_json::from_str::<Config>(&req.config)
+    let next = serde_json::from_str::<Config>(&req.config)
         .map_err(|_| ERR)?
-        .next(old)
+        .next(old)?;
+    dynamic::check_drafts(&next, old)?;
+    Ok(next)
 }
 
 fn save(old: &Config, next: &Config) -> Result<Value, String> {
@@ -73,6 +78,9 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
 
 fn rpc(method: &str) -> Result<Value, String> {
     match method {
+        "candidates" => Ok(dynamic::preview(&system::read_request()?)?),
+        "sync" => Ok(dynamic::sync()?),
+        "diagnose" => Ok(diagnosis::run(&system::read_request()?)?),
         "traffic" => Ok(traffic::read()),
         "activity" => Ok(activity::read(false)),
         "clear" => Ok(activity::read(true)),
@@ -105,7 +113,18 @@ fn rpc(method: &str) -> Result<Value, String> {
 }
 
 fn schema() -> Value {
-    json!({"traffic":{},"activity":{},"clear":{},"probe":{"token":"","index":0},"subscribe":{"url":"","cached":false,"allowHttp":false,"id":""},"nodes":{"id":""},"manage":{"id":"","op":"","label":"","token":"","batch":"","skip":""},"benchmark":{"token":"","index":0,"mode":"","batch":""},"match":{"target":"","ip":"","port":0,"network":"","mac":"","routing":""},"get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}})
+    json!({
+        "diagnose":{"mac":"","active":false},
+        "candidates":{"strategy":"","filter":""},
+        "sync":{},"traffic":{},"activity":{},"clear":{},
+        "probe":{"token":"","index":0},
+        "subscribe":{"url":"","cached":false,"allowHttp":false,"id":"","preview":false},
+        "nodes":{"id":""},
+        "manage":{"id":"","op":"","label":"","token":"","batch":"","skip":"","hours":0,"allowHttp":false},
+        "benchmark":{"token":"","index":0,"mode":"","batch":""},
+        "match":{"target":"","ip":"","port":0,"network":"","mac":"","routing":"","options":""},
+        "get":{},"devices":{},"status":{},"save":{"config":""},"disable":{}
+    })
 }
 
 fn main() -> ExitCode {
@@ -150,6 +169,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        "maintenance" => {
+            return if dynamic::maintenance().is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         "protect" => engine::protect(),
         "unprotect" => engine::unprotect(),
         "run" => engine::worker(),
@@ -176,13 +202,13 @@ mod tests {
         let acl = &acl["luci-app-phoneproxy"];
         assert_eq!(
             acl["read"],
-            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match","traffic"]}})
+            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match","traffic","candidates"]}})
         );
         assert_eq!(
             acl["write"],
-            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark"]}})
+            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark","sync","diagnose"]}})
         );
-        assert_eq!(schema().as_object().unwrap().len(), 14);
+        assert_eq!(schema().as_object().unwrap().len(), 17);
         assert_eq!(schema()["subscribe"]["allowHttp"], false);
     }
     #[test]

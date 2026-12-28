@@ -8,6 +8,8 @@
 'require phoneproxy.routing as routing';
 'require phoneproxy.outlets as outlets';
 'require phoneproxy.traffic as flow';
+'require phoneproxy.profiles as deviceProfiles';
+'require phoneproxy.diagnose as diagnostics';
 
 const call = (method, params = []) => rpc.declare({ object: 'phoneproxy', method, params });
 const getSettings = call('get');
@@ -48,6 +50,11 @@ function select(id, options, value) {
 // The icons and connection graphic are local SVG. Labels and values stay in
 // the DOM, even on machines without external fonts or Internet access.
 const symbols = {
+	star:'m12 2 3.1 6.4 7 .9-5.1 5 1.2 7-6.2-3.4-6.2 3.4 1.2-7-5.1-5 7-.9z',
+	copy:'M8 8h13v13H8zM16 4V3H3v13h1',
+	apps:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+	clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l4 2',
+	diagnose:'M3 3v5a5 5 0 0 0 10 0V3M3 3h2m6 0h2M8 13v2a6 6 0 0 0 12 0v-3m2-2a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
 	chart:'M3 3v18h18M8 15v-4m5 4V6m5 9V9',
 	arrowUp:'M12 20V4m-6 6 6-6 6 6',
 	arrowDown:'M12 4v16m-6-6 6 6 6-6',
@@ -222,10 +229,13 @@ return view.extend({
 
 		const root = el('div', 'pp');
 		const readonly = !L.hasViewPermission();
-		let saved = first.config, status = first.status, busy = false;
+		let saved = first.config, status = first.status, busy = false, feedEvent = first.status.feedEvent;
 		let selected = new Set(saved.macs);
 		let mode = saved.mode, nodes = [], savedNode = null;
-		let shell, policy;
+		let shell, policy, profiles, matcher;
+		const listSelected=()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac});
+		const named=d=>({...d,name:profiles?.alias(d.mac)||d.name});
+		const devices=()=>listSelected().map(named);
 		const state = el('span', 'pp-state');
 		const coreState = el('span', 'pp-core');
 		const stop = button([icon('power'), '停用代理'], 'pp-stop', () => apply('disable'));
@@ -249,11 +259,11 @@ return view.extend({
 				const recent=rows.find(r=>r.mac===mac && time-r.last<120);
 				const count=status.perDevice?.[mac];
 				const hit=(count?.tcp||0)+(count?.udp||0);
-				const live=saved.enabled&&status.state==='running'&&saved.macs.includes(mac);
+				const live=saved.enabled&&status.state==='running'&&saved.macs.includes(mac)&&!saved.profiles?.[mac]?.paused;
 				el.hidden=!live;
 				el.nextElementSibling.hidden=live;
 				if(live){
-					const label=recent?.state==='idle'?'空连接':recent?.state==='received'?(recent.route==='direct'?'直连回传':recent.route==='proxy'?'代理回传':'已回传'):
+					const label=recent?.state==='idle'?'空连接':recent?.state==='received'?(recent.route==='direct'?'直连回传':recent.route==='proxy'&&recent.node?'代理回传':'已回传'):
 						recent?.state==='rejected'?'已拒绝':recent?.state==='pending'?'连接中':recent?'未回传':
 						hit?'仅命中':'未命中';
 					el.textContent=label;
@@ -327,7 +337,7 @@ return view.extend({
 				el('p','pp-muted','同一 MAC 地址重新连接后自动沿用代理，IP 变化不影响分流。若手机轮换私有地址，请点「重新绑定」，并为这个 Wi-Fi 使用固定私有地址。')])]);
 		const repairNote=el('p','pp-muted pp-repaired');
 		reconnect.lastChild.append(repairNote);
-		const assignLink=button([icon('switchNode'),'分配设备出口'],'pp-secondary',()=>shell.visit('outlets'));
+		const assignLink=button([icon('settings'),'编辑设备策略'],'pp-secondary',()=>shell.visit('profiles'));
 		left.append(title,toolbar,columns,list,el('div','pp-device-exits',[manualDevice,assignLink]),reconnect);
 		// A rotating private address is a new identity. Exchanging it is an
 		// explicit draft edit, never an automatic match by hostname or IP.
@@ -352,7 +362,7 @@ return view.extend({
 					const addr = importer.normalizeMAC(target.value==='manual' ? address.value : target.value);
 					if (selected.has(addr)) throw new Error('这个地址已被选中，请选择其他地址。');
 					if (!selected.has(d.mac)) throw new Error('设备选择已变化，请重新打开。');
-					exits.bind(d.mac,addr);
+					exits.bind(d.mac,addr);profiles.bind(d.mac,addr);
 					selected = new Set([...selected].map(m => m===d.mac ? addr : m));
 					search.value = '';
 					scope.value = 'selected';
@@ -409,11 +419,11 @@ return view.extend({
 			updateDeviceCount();
 			for (const d of rows) {
 				if (scope.value === 'wifi' && !d.wifi || scope.value === 'selected' && !selected.has(d.mac)) continue;
-				const terms = [d.name,d.ip,d.mac,d.ssid,d.mac.replaceAll(':',''),d.mac.replaceAll(':','-')];
+				const terms = [profiles?.alias(d.mac),d.name,d.ip,d.mac,d.ssid,d.mac.replaceAll(':',''),d.mac.replaceAll(':','-')];
 				if (query && !terms.join(' ').toLowerCase().includes(query)) continue;
 				const box = E('input',{type:'checkbox'});
 				box.checked = selected.has(d.mac);
-				const label = d.name || '未命名设备';
+				const label = profiles?.alias(d.mac) || d.name || '未命名设备';
 				const identity = el('div','pp-identity',[
 					el('strong','',label),
 					el('span','pp-address',d.ip || '暂无地址'),el('span','pp-hardware',d.mac)
@@ -439,7 +449,7 @@ return view.extend({
 				const evidence=button('','pp-evidence',()=>shell.visit('logs',d.mac));
 				evidence.dataset.evidence=d.mac;
 				evidence.hidden=true;
-				const noLog=el('span','pp-offline','—');
+				const noLog=el('span','pp-offline',saved.profiles?.[d.mac]?.paused?'已暂停':'—');
 				const bind = button('重新绑定','pp-link pp-rebind',() => rebind(d));
 				bind.title='更换 '+d.mac+' 的绑定地址';
 				bind.hidden=!box.checked;
@@ -481,10 +491,11 @@ return view.extend({
 		function subMode(){return mode==='subscription';}
 		const exits=outlets.create({
 			root,el,icon,button,describe,field,input,select,styleControl,makeToggle,notice,readonly,
-			routing:()=>policy?.value()||saved.routing,mode:()=>mode,visit:key=>shell.visit(key),busy:()=>busy,changed:updateTransport,busyChanged:()=>showStatus(status),
+			routing:key=>policy?.value(key)||saved.routing,policies:()=>policy?.all()||[saved.routing],
+			network:key=>profiles.network(key),syncGroups:()=>syncGroups(),mode:()=>mode,visit:key=>shell.visit(key),busy:()=>busy,changed:updateTransport,busyChanged:()=>showStatus(status),
 			nodeName:()=>mode==='mihomo'?nodes[Number(pick.value)]?.name||savedNode?.name:
 				subMode()?(saved.mode==='subscription'?saved.node?.name:null):server.value,
-			selected:()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac}),
+			selected:devices,
 			udp:()=>udp.value
 		},first);
 		const subPanel=exits.sub;
@@ -658,17 +669,16 @@ return view.extend({
 			el('div','pp-network',[field('入站设备',iface),el('div','',[field('UDP 处理',udp),udpHint]),
 				el('div','',[field('DNS 处理',dns),dnsHint])]),protection]);
 		stack.append(advanced);
-		policy=routing.create({exits,
-			el,icon,button,describe,input,field,select,makeToggle,styleControl,readonly,root,notice,
-			visit:key=>shell.visit(key),changed:updateTransport,dns:()=>dns.value,udp:()=>udp.value,
-			selected:()=>[...selected].map(mac=>{
-				const d=inventory.devices?.find(row=>row.mac===mac);
-				return d?.name || d?.ip || mac;
-			})
-		},first.geo,saved.routing);
-		settings.append(policy.section,exits.section,exits.groups);
-		const matcher=outlets.matcher({el,icon,input,select,button,field,styleControl,policy:policy.value,
-			selected:()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac}),predicted:exits.predicted,targetName:exits.targetName});
+		const common={root,el,icon,button,describe,input,field,select,makeToggle,styleControl,readonly,notice,
+			visit:(key,mac)=>shell.visit(key,mac),dns:()=>dns.value,udp:()=>udp.value};
+		profiles=deviceProfiles.create({...common,list:listSelected,assigned:exits.assigned,assign:exits.assign,
+			choices:exits.selectionOptions,addChoices:exits.addChoices,protected:()=>protect.box.checked,saved:()=>saved.macs,
+			shared:()=>policy?.value()||saved.routing,changed:()=>{updateTransport();renderDevices();}},saved.profiles);
+		const diagnose=diagnostics.create({...common,list:()=>inventory.devices||[],saved:()=>saved});
+		policy=routing.create({...common,exits,profiles,devices,changed:updateTransport,scopeChanged:key=>matcher?.focus(key)},first.geo,saved.routing);
+		settings.append(profiles.section,policy.section,policy.apps,exits.section,exits.groups,diagnose.section);
+		matcher=outlets.matcher({...common,policy:policy.value,network:profiles.network,
+			selected:devices,predicted:exits.predicted,targetName:exits.targetName});
 		policy.section.append(matcher.box);
 		const brief = el('div','pp-brief');
 		const enable = button('保存并启用','pp-primary',() => apply('enable'));
@@ -686,20 +696,20 @@ return view.extend({
 				user.value !== (saved.node?.username || '') ||
 				tls.box.checked !== !!saved.node?.tls || password.value !== '' ||
 				(!clear.label.hidden && clear.box.checked) || !!url.value);
-			return policy.dirty() || exits.dirty() || !sameMACs() || mode !== saved.mode || !!mac.value ||
+			return profiles.dirty() || policy.dirty() || exits.dirty() || !sameMACs() || mode !== saved.mode || !!mac.value ||
 				(mode === 'mihomo' && !!raw.value) || (subMode() && exits.feedDirty()) || manualChanged ||
 				udp.value !== saved.udp || dns.value !== saved.dns || iface.value !== defaultDevice() ||
 				protect.box.checked !== !!saved.protect;
 		}
 		function updateDraft() {
 			const dirty = isDirty();
-			policy.sync();exits.sync();matcher.sync();
+			profiles.sync();policy.sync();exits.sync();matcher.sync();diagnose.sync();
 			shell?.sync(dirty);
 			pending.hidden = reset.hidden = !dirty;
 			reset.disabled = busy || readonly;
 			const selectedMode = subMode() ? selectedSubscription()?.name || saved.subscription && saved.node?.name || '订阅' : mode === 'mihomo' && nodes.length && pick.value && nodes[Number(pick.value)]
 				? nodes[Number(pick.value)].name : modeLabel[mode];
-			brief.textContent = selected.size ? '已选 ' + selected.size + ' 台 · ' + (policy.value().mode==='rule'?'规则代理':'全局代理')+' · '+selectedMode : '请选择需要代理的设备';
+			brief.textContent = selected.size ? '已选 ' + selected.size + ' 台 · ' + (devices().some(d=>profiles.get(d.mac))?'按设备分流':policy.value().mode==='rule'?'规则代理':'全局代理')+' · '+selectedMode : '请选择需要代理的设备';
 			stack.classList.toggle('pp-saved-node',!!savedNode && editor.hidden && mode === 'mihomo');
 		}
 		settings.addEventListener('input', e => {
@@ -710,8 +720,10 @@ return view.extend({
 		settings.addEventListener('change',updateDraft);
 		function updateTransport() {
 			const node = subMode() ? selectedSubscription() || (saved.subscription ? saved.node : null) : nodes.length && pick.value !== '' ? nodes[Number(pick.value)] : savedNode;
-			const noUDP = mode === 'http' || ((mode === 'mihomo' || subMode()) &&
-				(node?.type === 'http' || node?.type === 'ssh' || node?.udp === false));
+			const usesMain = !selected.size || devices().some(d=>!profiles.network(d.mac).paused &&
+				!exits.assigned(d.mac) && !profiles.hasUdp(d.mac));
+			const noUDP = usesMain && (mode === 'http' || ((mode === 'mihomo' || subMode()) &&
+				(node?.type === 'http' || node?.type === 'ssh' || node?.udp === false)));
 			udp.options[1].disabled = noUDP;
 			udp.options[2].disabled = protect.box.checked;
 			udp.value = (protect.box.checked && requestedUDP === 'direct') ||
@@ -752,7 +764,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.6.0')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.7.0')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);exits.status(s);
 			repairNote.hidden=!s.lastRepair;
@@ -790,7 +802,7 @@ return view.extend({
 			clear.box.checked = false;
 			requestedUDP = udp.value = saved.udp;
 			dns.value = saved.dns;
-			policy.reset(saved.routing);
+			profiles.reset(saved.profiles);policy.reset(saved.routing);
 			protect.box.checked = !!saved.protect;
 			syncInterfaces(defaultDevice());
 			mode = saved.mode;
@@ -810,7 +822,7 @@ return view.extend({
 				shell.visit('devices');
 				throw new Error('请先勾选一台设备或手动添加 MAC。');
 			}
-			const next = { enabled, revision: saved.revision, mode, macs: [...selected],routing:policy.value(),egress:exits.validate(),
+			const next = { enabled, revision: saved.revision, mode, macs: [...selected],profiles:profiles.value(),routing:policy.value(),egress:exits.validate(),
 				device: iface.value, udp: udp.value, dns: dns.value, protect: protect.box.checked };
 			if (mac.value.trim()) {
 				shell.visit('devices');manualDevice.open = true;
@@ -855,6 +867,26 @@ return view.extend({
 			}
 			return next;
 		}
+		async function syncGroups(){
+			if(busy||readonly||exits.wait()||isDirty())throw new Error('请先保存或还原草稿，再同步分组。');
+			const result=await call('sync')();
+			if(!result.ok)throw new Error(result.error||'同步失败，已保留原成员。');
+			await reloadSaved();
+			notice('已更新 '+result.changed+' 个分组'+(result.held?.length?'，另有 '+result.held.length+' 个分组候选不足，沿用原成员。':'。'));
+		}
+		async function reloadSaved(allowDraft=false){
+			const before=saved.revision;
+			const data=await outlets.load(await getSettings());
+			if(!data.config||data.catalogError||busy||exits.wait()||before!==saved.revision||root.querySelector('dialog[open]'))return;
+			const draft=isDirty(),auto=data.status.dynamic;
+			if(draft&&(!allowDraft||!auto?.ok||!auto.changed||auto.from!==before||auto.revision!==data.config.revision))return;
+			if(!draft&&!exits.feedDirty()){
+				exits.catalogs(data.catalogs);feedEvent=data.status.feedEvent;
+			}
+			saved=data.config;status=data.status;
+			if(draft)exits.adopt(saved);else resetFields();
+			showStatus(status);
+		}
 		async function apply(action) {
 			if (busy || readonly) return;
 			try {
@@ -888,11 +920,11 @@ return view.extend({
 			[user,'user'],[password,'lock'],[url,'link'],[filterNodes,'search'],[pick,'node'],
 			[iface,'lan'],[udp,null],[dns,null]
 		]) styleControl(control, glyph);
-		const traffic=flow.create({el,icon,button,clients:()=>inventory.devices||[],visit:(key,mac)=>shell.visit(key,mac)});
-		shell=admin.create({traffic,root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
+		const traffic=flow.create({el,icon,button,clients:()=>saved.macs.map(mac=>({...(inventory.devices?.find(d=>d.mac===mac)||{mac}),name:saved.profiles?.[mac]?.alias||inventory.devices?.find(d=>d.mac===mac)?.name})),visit:(key,mac)=>shell.visit(key,mac)});
+		shell=admin.create({traffic,profiles,diagnose,root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
 			coreNote,footer,actions,error,el,button,describe,icon,readonly,
 			saved:()=>saved,status:()=>status,busy:()=>busy,enable:()=>apply('enable'),
-			extra:n=>actions.querySelector('.pp-controls').prepend(n),clients:()=>[...(inventory.devices||[]),...[...selected].filter(mac=>!inventory.devices?.some(d=>d.mac===mac)).map(mac=>({mac}))],
+			extra:n=>actions.querySelector('.pp-controls').prepend(n),clients:()=>[...(inventory.devices||[]),...[...selected].filter(mac=>!inventory.devices?.some(d=>d.mac===mac)).map(mac=>({mac}))].map(named),
 			findDevice:addr=>{scope.value='all';search.value=addr;renderDevices();}
 		});
 		shell.visit('home');
@@ -907,6 +939,20 @@ return view.extend({
 			const before = saved.revision;
 			try {
 				const s = await getStatus();
+				if(!busy&&before===saved.revision&&!exits.wait()&&!root.querySelector('dialog[open]')){
+					if(s.revision!=null&&s.revision!==saved.revision){
+						if(!isDirty()||s.dynamic?.from===before&&s.dynamic?.revision===s.revision&&s.dynamic?.changed){
+							await reloadSaved(true);return;
+						}
+						notice('其他会话已保存新配置。当前草稿已保留，请在刷新前核对更改。',true);
+					}else if(s.feedEvent!==feedEvent&&!isDirty()){
+						const data=await outlets.load(await getSettings());
+						if(!data.catalogError&&!busy&&!exits.wait()&&!isDirty()&&before===saved.revision&&
+							!root.querySelector('dialog[open]')&&data.status.feedEvent===s.feedEvent){
+							exits.catalogs(data.catalogs);feedEvent=s.feedEvent;
+						}
+					}
+				}
 				if(++refreshTick%(root.dataset.view==='devices'?3:6)===0 && !busy){
 					const fresh=await L.resolveDefault(getDevices(),null);
 					if(fresh?.devices&&!busy&&saved.revision===before){

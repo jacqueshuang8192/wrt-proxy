@@ -19,23 +19,32 @@ pub fn ports(c: &Config) -> Vec<u16> {
     for i in 0..c.macs.len() {
         if crate::egress::overrides(c, i) {
             p.push(crate::egress::socks(c, i));
-            if c.udp == Udp::Proxy {
+            if c.udp_for(&c.macs[i]) == Udp::Proxy {
                 p.push(crate::egress::udp(c, i));
             }
         }
     }
-    if c.udp == Udp::Proxy {
+    if c.any_udp() {
         p.push(17942);
     }
-    if c.dns == Dns::Proxy {
+    if c.any_dns() {
         p.push(17953);
     }
     p
 }
 
 fn begin(c: &Config, table: &str) -> String {
-    let macs = c.macs.join(", ");
-    format!("add table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n    set clients {{ type ether_addr; elements = {{ {macs} }}; }}\n")
+    let mut macs = c
+        .macs
+        .iter()
+        .filter(|m| !c.paused(m))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !macs.is_empty() {
+        macs = format!("elements = {{ {macs} }};");
+    }
+    format!("add table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n    set clients {{ type ether_addr; {macs} }}\n")
 }
 
 fn selector(c: &Config) -> String {
@@ -85,34 +94,45 @@ pub fn traffic(c: &Config, only_guard: bool) -> String {
         return s;
     }
     s.push_str("    chain selected_nat {\n");
-    if c.dns == Dns::Proxy {
-        for (i, m) in c.macs.iter().enumerate() {
+    for (i, m) in c.macs.iter().enumerate() {
+        if !c.paused(m) && c.dns_for(m) == Dns::Proxy {
             s.push_str(&format!("        ether saddr {m} meta l4proto {{ tcp, udp }} th dport 53 counter redirect to :17953 comment \"pp_dns_{i}\"\n"));
         }
-    } else {
-        s.push_str("        meta l4proto { tcp, udp } th dport 53 return\n");
     }
+    s.push_str("        meta l4proto { tcp, udp } th dport 53 return\n");
     s.push_str(LOCAL);
     for (i, m) in c.macs.iter().enumerate() {
+        if c.paused(m) {
+            continue;
+        }
         let p = ingress(i);
         s.push_str(&format!("\n        ether saddr {m} meta l4proto tcp counter redirect to :{p} comment \"pp_tcp_{i}\""));
     }
     s.push_str(&format!("\n    }}\n    chain preroute {{\n        type nat hook prerouting priority -105; policy accept;\n        {who} jump selected_nat\n    }}\n"));
-    if c.udp == Udp::Proxy {
+    if c.any_udp() {
         s.push_str(&format!(
             "    chain proxy_udp {{\n        udp dport 53 return\n{LOCAL}\n"
         ));
         for (i, m) in c.macs.iter().enumerate() {
+            if c.paused(m) || c.udp_for(m) != Udp::Proxy {
+                continue;
+            }
             let port = crate::egress::udp(c, i);
             s.push_str(&format!("        ether saddr {m} meta l4proto udp counter tproxy to :{port} meta mark set meta mark | 0x40000000 accept comment \"pp_udp_{i}\"\n"));
         }
         s.push_str(&format!("    }}\n    chain pp_mark {{\n        type filter hook prerouting priority -145; policy accept;\n        {who} meta l4proto udp jump proxy_udp\n    }}\n"));
     }
-    if c.udp != Udp::Direct {
+    if c.macs
+        .iter()
+        .any(|m| !c.paused(m) && c.udp_for(m) != Udp::Direct)
+    {
         s.push_str(&format!(
             "    chain block_udp {{\n        udp dport 53 return\n{LOCAL}\n"
         ));
         for (i, m) in c.macs.iter().enumerate() {
+            if c.paused(m) || c.udp_for(m) == Udp::Direct {
+                continue;
+            }
             s.push_str(&format!("        ether saddr {m} counter reject with icmpx type port-unreachable comment \"pp_block_{i}\"\n"));
         }
         s.push_str(&format!("    }}\n    chain forward {{\n        type filter hook forward priority -10; policy accept;\n        {who} meta l4proto udp jump block_udp\n    }}\n"));
@@ -125,11 +145,13 @@ pub fn traffic(c: &Config, only_guard: bool) -> String {
 pub fn protection(c: &Config) -> String {
     let mut s = begin(c, LOCK);
     let who = selector(c);
-    let allow_dns = if c.dns == Dns::Router {
-        "th dport 53 return"
-    } else {
-        ""
-    };
+    let allow_dns = c
+        .macs
+        .iter()
+        .filter(|m| !c.paused(m) && c.dns_for(m) == Dns::Router)
+        .map(|m| format!("ether saddr {m} th dport 53 return"))
+        .collect::<Vec<_>>()
+        .join("\n        ");
     s.push_str(&format!(
         r#"    chain outgoing {{
 {LOCAL}
@@ -142,14 +164,15 @@ pub fn protection(c: &Config) -> String {
     }}
 "#
     ));
-    if c.dns == Dns::Proxy {
-        s.push_str(&format!(
-            r#"    chain input {{
-        type filter hook input priority -15; policy accept;
-        {who} meta l4proto {{ tcp, udp }} th dport 53 counter reject
-    }}
-"#
-        ));
+    if c.any_dns() {
+        let macs = c
+            .macs
+            .iter()
+            .filter(|m| !c.paused(m) && c.dns_for(m) == Dns::Proxy)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        s.push_str(&format!("    chain input {{\n        type filter hook input priority -15; policy accept;\n        iifname \"{}\" ether saddr {{ {macs} }} meta l4proto {{ tcp, udp }} th dport 53 counter reject\n    }}\n",c.device));
     }
     s.push_str("}\n");
     s

@@ -3,7 +3,7 @@
 //! Counting starts *after* the loopback SOCKS negotiation with Mihomo.
 use crate::{
     activity::{self as log, Journal, Meter},
-    config::{Config, Result, Udp},
+    config::{Config, Result},
     rules, system as sys,
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -271,9 +271,14 @@ async fn serve(
         let mut ticks = 0_u32;
         loop {
             sleep(Duration::from_secs(2)).await;
-            if c.udp == Udp::Proxy {
+            if c.any_udp() {
                 let sample = book.clone();
-                let selected = c.macs.clone();
+                let selected = c
+                    .macs
+                    .iter()
+                    .filter(|m| !c.paused(m) && c.udp_for(m) == crate::config::Udp::Proxy)
+                    .cloned()
+                    .collect::<Vec<_>>();
                 let _ =
                     tokio::task::spawn_blocking(move || log::sample_udp(&sample, &selected)).await;
             }
@@ -290,6 +295,9 @@ async fn serve(
                 let _ = tokio::task::spawn_blocking(move || crate::engine::maintain(&config)).await;
             }
             if ticks == 0 {
+                let _ = thread::Builder::new().name("pp-tick".into()).spawn(|| {
+                    sys::exec("/usr/libexec/rpcd/phoneproxy", &["maintenance"]);
+                });
                 if let Ok(mut b) = book.lock() {
                     b.prune();
                 }

@@ -89,6 +89,7 @@ struct Request {
     network: String,
     mac: String,
     routing: String,
+    options: String,
 }
 
 fn local(ip: IpAddr) -> bool {
@@ -115,7 +116,7 @@ fn local(ip: IpAddr) -> bool {
 }
 fn evaluate(req: Request, c: &Config) -> Result<Value> {
     let mut routing: Routing = if req.routing.is_empty() {
-        c.routing.clone().unwrap_or_default()
+        c.policy_for(&req.mac).cloned().unwrap_or_default()
     } else {
         serde_json::from_str(&req.routing).map_err(|_| INPUT)?
     };
@@ -135,20 +136,38 @@ fn evaluate(req: Request, c: &Config) -> Result<Value> {
         ip
     };
     let reply = |action: Action, rule: &str, rank: usize| json!({"ok":true,"action":action.name(),"rule":rule,"rank":rank,"ipKnown":ip.is_some()});
-    if !req.mac.is_empty() && !c.macs.contains(&req.mac) {
+    #[derive(Deserialize)]
+    struct Options {
+        dns: crate::config::Dns,
+        udp: Udp,
+        paused: bool,
+    }
+    let options: Options = if req.options.is_empty() {
+        Options {
+            dns: c.dns_for(&req.mac),
+            udp: c.udp_for(&req.mac),
+            paused: c.paused(&req.mac),
+        }
+    } else {
+        serde_json::from_str(&req.options).map_err(|_| INPUT)?
+    };
+    if !req.mac.is_empty() && !c.macs.contains(&req.mac) && req.options.is_empty() {
         return Ok(reply(Action::Direct, "未选设备", 0));
+    }
+    if options.paused {
+        return Ok(reply(Action::Direct, "已暂停代理", 0));
     }
     if req.port == 53 {
         return Ok(
-            json!({"ok":true,"action":if c.dns==crate::config::Dns::Proxy{"dns"}else{"direct"},"rank":0,"rule":"普通 DNS"}),
+            json!({"ok":true,"action":if options.dns==crate::config::Dns::Proxy{"dns"}else{"direct"},"rank":0,"rule":"普通 DNS"}),
         );
     }
     if ip.is_some_and(local) {
         return Ok(reply(Action::Direct, "局域网例外", 0));
     }
-    if req.network == "UDP" && c.udp != Udp::Proxy {
+    if req.network == "UDP" && options.udp != Udp::Proxy {
         return Ok(reply(
-            if c.udp == Udp::Block {
+            if options.udp == Udp::Block {
                 Action::Reject
             } else {
                 Action::Direct
@@ -223,6 +242,33 @@ pub fn run(raw: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn per_device_and_draft_network_settings() {
+        let mut c = crate::config::tests::sample();
+        let m = c.macs[0].clone();
+        c.profiles=Some(serde_json::from_value(json!({&m:{"udp":"direct","dns":"proxy","routing":{"mode":"rule","fallback":"reject","items":[]}}})).unwrap());
+        for (port, network, options, expected) in [
+            (443, "TCP", "", "reject"),
+            (443, "UDP", "", "direct"),
+            (53, "UDP", "", "dns"),
+            (
+                443,
+                "TCP",
+                r#"{"dns":"router","udp":"block","paused":true}"#,
+                "direct",
+            ),
+        ] {
+            let r = Request {
+                mac: m.clone(),
+                target: "example.com".into(),
+                network: network.into(),
+                port,
+                options: options.into(),
+                ..Default::default()
+            };
+            assert_eq!(evaluate(r, &c).unwrap()["action"], expected);
+        }
+    }
     #[test]
     fn domain_boundaries_and_modes() {
         assert!(suffix("a.example.com", "example.com"));

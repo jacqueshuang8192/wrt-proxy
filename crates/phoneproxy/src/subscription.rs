@@ -1,11 +1,13 @@
 //! Pull a public subscription into a private preview. HTTP requires explicit
-//! consent for each pull and TLS must never be downgraded by a redirect.
+//! consent for each manual pull or an explicit schedule, and no TLS downgrade.
+mod smart;
 use crate::{
     config::{self, Config, Mode, Result, Udp},
     system as sys,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub(crate) use smart::{identity, tick};
 use std::{
     fs,
     io::{Read, Write},
@@ -47,6 +49,8 @@ struct Removed {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default)]
+    meta: smart::Metadata,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trash: Vec<Removed>,
     pub keys: Vec<String>,
@@ -167,7 +171,7 @@ fn checked_hop(url: &str, allow_http: bool, tls_seen: bool) -> Result<Endpoint<'
 
 // Resolve, validate and pin each hop. curl sees no subscription token in
 // argv or the environment, and cannot follow an unchecked redirect.
-fn fetch(url: &str, allow_http: bool) -> Result<String> {
+fn fetch(url: &str, allow_http: bool) -> Result<(String, Option<smart::Quota>)> {
     let mut current = url.to_owned();
     let start = Instant::now();
     let mut tls_seen = false;
@@ -214,7 +218,7 @@ fn fetch(url: &str, allow_http: bool) -> Result<String> {
                 "--user-agent",
                 "Clash.Meta/1.19.36",
                 "--write-out",
-                "\n%{http_code}\t%{redirect_url}",
+                "\n%{http_code}\t%{redirect_url}\t%header{subscription-userinfo}",
                 "--config",
                 "-",
             ])
@@ -252,14 +256,19 @@ fn fetch(url: &str, allow_http: bool) -> Result<String> {
         }
         let pos = bytes.iter().rposition(|&x| x == b'\n').ok_or(DOWNLOAD)?;
         let trailer = std::str::from_utf8(&bytes[pos + 1..]).map_err(|_| DOWNLOAD)?;
-        let (code, next) = trailer.split_once('\t').ok_or(DOWNLOAD)?;
+        let (code, rest) = trailer.split_once('\t').ok_or(DOWNLOAD)?;
+        let (next, header) = rest.split_once('\t').ok_or(DOWNLOAD)?;
+        let info = smart::quota(header);
         match code {
             "200" => {
                 if pos > MAX {
                     return Err("订阅内容大于 2 MiB。");
                 }
                 bytes.truncate(pos);
-                return String::from_utf8(bytes).map_err(|_| "订阅内容不是 UTF-8 格式。");
+                return Ok((
+                    String::from_utf8(bytes).map_err(|_| "订阅内容不是 UTF-8 格式。")?,
+                    info,
+                ));
             }
             "301" | "302" | "303" | "307" | "308" => current = next.to_string(),
             "401" | "403" => return Err("订阅访问被拒绝，请检查链接是否已过期。"),
@@ -295,6 +304,7 @@ impl Catalog {
         let count = nodes.len();
         Ok(Self {
             trash: vec![],
+            meta: Default::default(),
             keys: (0..count)
                 .map(|_| random_id())
                 .collect::<Result<Vec<_>>>()?,
@@ -317,13 +327,14 @@ impl Catalog {
             .enumerate()
             .map(|(i, n)| {
                 json!({
-                    "id":self.keys[i],"index":i,"type":n["type"],
+                    "id":self.keys[i],"favorite":self.favorite(&self.keys[i]),"index":i,"type":n["type"],
                     "name":n["name"].as_str().unwrap_or("").chars().take(96).collect::<String>(),
                     "udp":n["udp"]!=false&&!matches!(n["type"].as_str(),Some("http"|"ssh"))
                 })
             })
             .collect();
-        json!({"ok":true,"source":self.source.public(),"token":self.token,"nodes":nodes,"skipped":self.skipped,"removed":self.trash.len()})
+        let trash=self.trash.iter().map(|t|json!({"id":t.key,"name":t.node["name"].as_str().unwrap_or_default().chars().take(96).collect::<String>(),"type":t.node["type"]})).collect::<Vec<_>>();
+        json!({"ok":true,"source":self.description(),"token":self.token,"nodes":nodes,"skipped":self.skipped,"removed":self.trash.len(),"trash":trash})
     }
 
     // Move entries out of the usable catalog without throwing away credentials.
@@ -350,8 +361,12 @@ impl Catalog {
     }
     fn protected(&self, i: usize, c: &Config) -> bool {
         let id = &self.keys[i];
+        self.favorite(id) || self.bound(i, c)
+    }
+    fn bound(&self, i: usize, c: &Config) -> bool {
+        let id = &self.keys[i];
         c.primary_id.as_ref() == Some(id)
-            || c.node.as_ref() == Some(&self.nodes[i])
+            || (c.primary_id.is_none() && c.node.as_ref() == Some(&self.nodes[i]))
             || c.snapshots.contains_key(id)
     }
     fn cleanup(
@@ -406,6 +421,7 @@ impl Catalog {
         // Identical nodes keep their ID when the provider changes ordering.
         // A changed credential or address never silently reassigns a device.
         let mut used = vec![false; old.nodes.len()];
+        let mut retained = vec![false; self.nodes.len()];
         for (i, node) in self.nodes.iter().enumerate() {
             if let Some(j) = old
                 .nodes
@@ -414,22 +430,21 @@ impl Catalog {
                 .position(|(j, n)| !used[j] && node == n)
             {
                 used[j] = true;
+                retained[i] = true;
                 self.keys[i].clone_from(&old.keys[j]);
             }
         }
         let mut exclude = std::collections::BTreeSet::new();
         for old in &old.trash {
-            if let Some((i, _)) = self
-                .nodes
-                .iter()
-                .enumerate()
-                .find(|(i, n)| *n == &old.node && !exclude.contains(&self.keys[*i]))
-            {
+            if let Some((i, _)) = self.nodes.iter().enumerate().find(|(i, n)| {
+                !retained[*i] && *n == &old.node && !exclude.contains(&self.keys[*i])
+            }) {
                 self.keys[i].clone_from(&old.key);
                 exclude.insert(old.key.clone());
             }
         }
         self.partition(&exclude);
+        self.inherit(old);
     }
 }
 
@@ -509,10 +524,17 @@ pub fn summaries() -> Result<Value> {
     let mut feeds = Vec::new();
     for id in ids(dir)? {
         let c = load_catalog(dir, &id)?;
-        feeds.push(c.source.public());
+        feeds.push(c.description());
     }
     feeds.sort_by_key(|v| std::cmp::Reverse(v["updated"].as_u64().unwrap_or(0)));
     Ok(Value::Array(feeds))
+}
+pub fn visit(mut f: impl FnMut(Catalog)) -> Result<()> {
+    let dir = Path::new(LIBRARY);
+    for id in ids(dir)? {
+        f(load_catalog(dir, &id)?);
+    }
+    Ok(())
 }
 pub fn lookup_many(wanted: &[String]) -> Result<std::collections::BTreeMap<String, Value>> {
     let mut found = std::collections::BTreeMap::new();
@@ -586,6 +608,14 @@ pub fn manage(raw: &str) -> Result<Value> {
         return Err(EXPIRED);
     }
     match form["op"].as_str() {
+        Some(op @ ("commit" | "cancel")) => {
+            return smart::preview_action(&c, op, form["label"].as_str().unwrap_or_default())
+        }
+        Some(op @ ("favorite" | "dedup" | "duplicates" | "recover")) => {
+            return smart::manage_nodes(&mut c, &form, op)
+        }
+        Some("schedule") => smart::configure(&mut c, &form)?,
+
         Some("prune") | Some("restore") => {
             let count = if form["op"] == "restore" {
                 let n = c.trash.len();
@@ -606,6 +636,7 @@ pub fn manage(raw: &str) -> Result<Value> {
             if count > 0 {
                 c.token = random_id()?;
                 save_catalog(dir, &c)?;
+                crate::dynamic::queue();
             }
             return Ok(
                 json!({"ok":true,"changed":count,"removed":c.trash.len(),"remaining":c.nodes.len()}),
@@ -629,10 +660,17 @@ pub fn manage(raw: &str) -> Result<Value> {
                 .as_ref()
                 .is_some_and(|sub| sub.url == c.source.url)
                 || c.keys.iter().any(|k| cfg.snapshots.contains_key(k))
+                || cfg.egress.as_ref().is_some_and(|p| {
+                    p.groups
+                        .iter()
+                        .any(|g| g.dynamic.as_ref().is_some_and(|f| f.source == id))
+                })
             {
-                return Err("当前配置还在使用此订阅。请先更换主节点并取消相关备用或设备绑定。");
+                return Err("当前配置还在使用此订阅，请先检查主节点、设备绑定、代理组和分流规则。");
             }
             fs::remove_file(catalog_path(dir, id)?).map_err(|_| sys::WRITE_ERROR)?;
+            sys::remove("next-feed-check");
+            crate::dynamic::queue();
         }
         _ => return Err("未知订阅操作。"),
     }
@@ -646,6 +684,7 @@ pub fn pull(raw: &str) -> Result<Value> {
         id: String,
         cached: bool,
         allow_http: bool,
+        preview: bool,
     }
     let form: Request = serde_json::from_str(raw).map_err(|_| BAD)?;
     let _lock = sys::lock("subscribe.lock", false)?;
@@ -673,16 +712,23 @@ pub fn pull(raw: &str) -> Result<Value> {
     if existing.is_none() && ids(dir)?.len() >= 8 {
         return Err("已保存 8 个订阅，请先删除不用的订阅。");
     }
-    let data = fetch(&url, form.allow_http)?;
+    let (data, quota) = fetch(&url, form.allow_http)?;
     let mut c = Catalog::parse(url, &data, random_id()?)?;
+    c.meta.quota = quota;
     if let Some(prev) = existing {
         c.replace_metadata(&prev);
+        if !c.nodes.is_empty() {
+            c.meta.diff = Some(c.diff(&prev, &sys::load()?));
+            if form.preview {
+                return smart::preview(c);
+            }
+        }
     }
     if c.nodes.is_empty() {
         return Err("更新结果中没有可用的未清理节点，已保留原列表。");
     }
     sys::private_dir(Path::new("/etc/phoneproxy"))?;
-    save_catalog(dir, &c)?;
+    smart::commit(&c)?;
     let mut result = c.response();
     result["feeds"] = summaries()?;
     Ok(result)
@@ -692,7 +738,7 @@ pub fn pull(raw: &str) -> Result<Value> {
 /// the preview cache, return node details, or open a connection to any node.
 pub fn check(url: &str, allow_http: bool) -> Result<Value> {
     let url = url.trim();
-    let raw = fetch(url, allow_http)?;
+    let (raw, _) = fetch(url, allow_http)?;
     let catalog = Catalog::parse(url.to_owned(), &raw, String::new())?;
     let mut types = std::collections::BTreeMap::new();
     for node in &catalog.nodes {
@@ -777,6 +823,34 @@ mod tests {
         refreshed.restore();
         assert_eq!(refreshed.keys, original);
         assert_eq!(refreshed.source.count, 7);
+    }
+    #[test]
+    fn identical_duplicates_keep_the_used_id_before_discarded_copies() {
+        let node = "{type: http, name: Duplicate, server: demo.invalid, port: 3128}";
+        let url = "https://example.test/";
+        let mut original = Catalog::parse(
+            url.into(),
+            &format!("[{node}, {node}]"),
+            random_id().unwrap(),
+        )
+        .unwrap();
+        let keep = original.keys[0].clone();
+        let remove = original.keys[1].clone();
+        original.partition(&std::collections::BTreeSet::from([remove.clone()]));
+        let mut refreshed = Catalog::parse(
+            url.into(),
+            &format!("[{node}, {node}]"),
+            random_id().unwrap(),
+        )
+        .unwrap();
+        refreshed.replace_metadata(&original);
+        assert_eq!(refreshed.keys, std::slice::from_ref(&keep));
+        assert_eq!(refreshed.trash[0].key, remove);
+        let mut single =
+            Catalog::parse(url.into(), &format!("[{node}]"), random_id().unwrap()).unwrap();
+        single.replace_metadata(&original);
+        assert_eq!(single.keys, [keep]);
+        assert!(single.trash.is_empty());
     }
     #[test]
     fn saved_feed_survives_age_reorder_and_failed_replacement() {

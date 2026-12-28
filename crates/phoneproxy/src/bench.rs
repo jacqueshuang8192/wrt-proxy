@@ -114,12 +114,66 @@ pub fn measure(port: u16, mode: Test) -> Value {
         "bytes":sample.map(|(_,n)|n),"time":activity::now(),"duration":start.elapsed().as_millis() as u64,
         "detail":if ping.is_none(){"两个检测地址均未通过"}else if !first_ok{"备用检测地址通过"}else if download&&sample.is_none(){"可连接，下载样本未完成"}else{"已完成"}})
 }
+// Twenty compact samples per opaque node id, in tmpfs only. One sample
+// represents one completed test, not the number of HTTP requests it made.
+fn score(report: &mut Value, previous: Option<&Value>) {
+    let mut samples = previous
+        .and_then(|v| v["_runs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let ok = report["alive"] == true;
+    samples.push(if ok {
+        json!([report["ms"], report["jitter"]])
+    } else {
+        Value::Null
+    });
+    if samples.len() > 20 {
+        samples.drain(..samples.len() - 20);
+    }
+    let mut delay = Vec::new();
+    let mut variations = Vec::new();
+    for s in &samples {
+        if let Some(ms) = s[0].as_u64() {
+            if let Some(&last) = delay.last() {
+                variations.push(ms.abs_diff(last));
+            }
+            if let Some(j) = s[1].as_u64() {
+                variations.push(j);
+            }
+            delay.push(ms);
+        }
+    }
+    let n = samples.len() as u64;
+    let successes = delay.len() as u64;
+    let average = |v: &[u64]| v.iter().sum::<u64>().checked_div(v.len() as u64);
+    let mean = average(&delay);
+    let jitter = average(&variations);
+    let stability = if successes == 0 {
+        0
+    } else {
+        let latency = 1500_u64.saturating_sub(mean.unwrap_or_default());
+        let smooth = 300_u64.saturating_sub(jitter.unwrap_or_default());
+        (600 * successes / n + 250 * latency / 1500 + 150 * smooth / 300 + 5) / 10
+    };
+    report["samples"] = json!(n);
+    report["successRate"] = json!((100 * successes + n / 2) / n);
+    report["meanMs"] = json!(mean);
+    report["variation"] = json!(jitter);
+    report["score"] = json!(stability);
+    report["_runs"] = json!(samples);
+}
+
 fn load() -> BTreeMap<String, Value> {
     serde_json::from_str(&sys::text(HISTORY)).unwrap_or_default()
 }
 pub fn history(ids: &[String]) -> Value {
     let mut history = load();
-    history.retain(|k, _| ids.contains(k));
+    history.retain(|k, v| {
+        if let Some(row) = v.as_object_mut() {
+            row.remove("_runs");
+        }
+        ids.contains(k)
+    });
     json!(history)
 }
 pub fn run(raw: &str) -> Result<Value> {
@@ -174,15 +228,48 @@ pub fn run(raw: &str) -> Result<Value> {
     } else if report["mbps"].is_number() {
         report["sampleTime"] = report["time"].clone();
     }
+    // A local startup/configuration error is not proof of a failed network test.
+    if report["attempts"].is_number() {
+        score(&mut report, tests.get(&key));
+    } else {
+        return Ok(report);
+    }
     tests.insert(key, report.clone());
+    report.as_object_mut().unwrap().remove("_runs");
     if tests.len() > 4096 {
         tests.retain(|_, v| {
             activity::now().saturating_sub(v["time"].as_u64().unwrap_or_default()) < 86400
         });
     }
-    let _ = sys::write(
+    sys::write(
         &sys::path(HISTORY),
         &serde_json::to_vec(&tests).unwrap_or_default(),
-    );
+    )?;
+    crate::dynamic::queue();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_score_tracks_both_loss_and_jitter() {
+        let mut fast = json!({"alive":true,"ms":30,"jitter":4});
+        score(&mut fast, None);
+        assert_eq!(fast["samples"], 1);
+        let mut failed = json!({"alive":false});
+        score(&mut failed, Some(&fast));
+        assert_eq!(failed["successRate"], 50);
+        assert!(failed["score"].as_u64() < fast["score"].as_u64());
+        let mut slow = json!({"alive":true,"ms":1500,"jitter":300});
+        score(&mut slow, Some(&fast));
+        assert!(slow["score"].as_u64() < fast["score"].as_u64());
+        for _ in 0..24 {
+            let mut report = json!({"alive":false});
+            score(&mut report, Some(&failed));
+            failed = report;
+        }
+        assert_eq!(failed["samples"], 20);
+        assert_eq!(failed["score"], 0);
+    }
 }

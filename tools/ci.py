@@ -134,6 +134,12 @@ class Guest:
             raise RuntimeError('Invalid bundled GeoIP/GeoSite data or initial strategy')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
+        if initial['config'].get('profiles') != {} or initial['feeds']:
+            raise RuntimeError('New installs must not create profiles or subscriptions')
+        empty = json.loads(self.run("ubus call phoneproxy candidates " + shlex.quote(json.dumps({
+            'strategy': 'fallback', 'filter': json.dumps({'limit': 2, 'sort': 'score'})}))))
+        if not empty.get('ok') or empty.get('ready') is not False or empty['members']:
+            raise RuntimeError('Dynamic group did not handle an empty node pool')
         for request, expected in [
             ({'url':'https://127.0.0.1/invalid'}, '内网'),
             ({'url':'http://127.0.0.1:8080/invalid', 'allowHttp':True}, '内网'),
@@ -147,7 +153,11 @@ class Guest:
             # The test interface and address are synthetic. No client traffic
             # is sent to the upstream. All guest networking is restricted.
             cfg = dict(initial['config'], enabled=True, mode='http', protect=True, routing={'mode':'rule'},
-                       macs=['02:00:00:00:01:07'], node={'server':'192.0.2.1','port':3128})
+                       macs=['02:00:00:00:01:07', '02:00:00:00:01:08', '02:00:00:00:01:09'],
+                       profiles={'02:00:00:00:01:08': {'alias': 'Lab', 'routing': {
+                           'mode': 'rule', 'items': [{'kind': 'GEOSITE', 'value': 'youtube', 'action': 'reject'}]}},
+                                 '02:00:00:00:01:09': {'paused': True}},
+                       node={'server':'192.0.2.1','port':3128})
             payload = json.dumps({'config': json.dumps(cfg)})
             reply = json.loads(self.run('ubus -t 35 call phoneproxy save ' + shlex.quote(payload)))
             if not reply.get('ok') or reply['status']['state'] != 'running' or not reply['status']['protected']:
@@ -156,6 +166,21 @@ class Guest:
             live = json.loads(self.run('cat /var/run/phoneproxy/live/config.yaml'))
             if live['rules'][:3] != ['GEOSITE,cn,DIRECT', 'GEOIP,CN,DIRECT,no-resolve', 'MATCH,PhoneProxy']:
                 raise RuntimeError('Wrong mainland policy in isolated guest')
+            if live['sub-rules']['device1'][0] != 'GEOSITE,youtube,REJECT':
+                raise RuntimeError('Independent device policy compiled incorrectly')
+            rules = self.run('nft list table inet phoneproxy')
+            if b'pp_tcp_1' not in rules or b'02:00:00:00:01:09' in rules:
+                raise RuntimeError('Paused device entered the selector')
+            for mac, action in zip(cfg['macs'], ('proxy', 'reject', 'direct')):
+                query = dict(target='www.youtube.com', port=443, network='TCP', mac=mac)
+                item = json.loads(self.run('ubus -t 30 call phoneproxy match ' + shlex.quote(json.dumps(query))))
+                if item.get('action') != action:
+                    raise RuntimeError('Unexpected per-device GeoSite result')
+            report = json.loads(self.run('ubus -t 35 call phoneproxy diagnose ' + shlex.quote(
+                json.dumps({'mac': cfg['macs'][1], 'active': False}))))
+            if (not report.get('ok') or report['active']
+                    or not any(row.get('counts', {}).get('proxy') == 0 for row in report['items'])):
+                raise RuntimeError('Passive diagnosis must distinguish idle state from real replies')
             for target, expected in [('www.baidu.com','GEOSITE,cn'), ('223.5.5.5','GEOIP,CN')]:
                 query = json.dumps(dict(target=target,port=443,network='TCP'))
                 preview = json.loads(self.run('ubus -t 30 call phoneproxy match ' + shlex.quote(query)))

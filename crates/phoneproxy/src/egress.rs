@@ -27,6 +27,8 @@ fn tolerance_default() -> u16 {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<crate::dynamic::Filter>,
     pub id: String,
     pub name: String,
     pub strategy: Strategy,
@@ -76,8 +78,22 @@ impl Plan {
     // Keep disabled rules' references for later, but don't start health
     // probes or require UDP capability for inactive targets.
     fn active_targets(&self, c: &Config) -> BTreeSet<String> {
-        let mut ids = self.assignments.values().cloned().collect::<BTreeSet<_>>();
-        if let Some(r) = c.routing.as_ref().filter(|r| r.active()) {
+        let mut ids = self
+            .assignments
+            .iter()
+            .filter(|(mac, _)| !c.paused(mac))
+            .map(|(_, id)| id.clone())
+            .collect::<BTreeSet<_>>();
+        for r in c
+            .routing
+            .iter()
+            .chain(c.profiles.iter().flat_map(|ps| {
+                ps.values()
+                    .filter(|p| !p.paused)
+                    .filter_map(|p| p.routing.as_ref())
+            }))
+            .filter(|r| r.active())
+        {
             ids.extend(
                 r.items
                     .iter()
@@ -94,6 +110,11 @@ impl Plan {
         self.assignments.values().chain(
             c.routing
                 .iter()
+                .chain(
+                    c.profiles
+                        .iter()
+                        .flat_map(|ps| ps.values().filter_map(|p| p.routing.as_ref())),
+                )
                 .flat_map(|r| {
                     r.items
                         .iter()
@@ -145,6 +166,9 @@ impl Plan {
             }
             if !(30..=3600).contains(&g.interval) || g.tolerance > 2000 {
                 return Err("代理组检测间隔或切换阈值无效。");
+            }
+            if let Some(filter) = &g.dynamic {
+                filter.validate(g.strategy)?;
             }
             let valid_count = if g.strategy == Strategy::Single {
                 g.members.len() == 1
@@ -208,18 +232,44 @@ pub fn validate(c: &mut Config) -> Result<()> {
     let plan = c.egress.get_or_insert_default().clone();
     plan.validate(c)?;
     let ids = plan.references(c);
-    let mut used = plan.active_targets(c);
+    let mut used = BTreeSet::new();
+    let mut default_udp = false;
+    for m in &c.macs {
+        if c.paused(m) || c.udp_for(m) != Udp::Proxy {
+            continue;
+        }
+        if let Some(id) = plan.assignments.get(m) {
+            used.insert(id.clone());
+        } else {
+            default_udp = true;
+        }
+        if let Some(r) = c.policy_for(m).filter(|r| r.active()) {
+            used.extend(
+                r.items
+                    .iter()
+                    .filter(|i| i.enabled && !i.target.is_empty())
+                    .map(|i| i.target.clone()),
+            );
+            if !r.fallback_target.is_empty() {
+                used.insert(r.fallback_target.clone());
+            }
+        }
+    }
     for g in &plan.groups {
         if used.contains(&g.id) {
             used.extend(g.members.iter().cloned());
         }
     }
-    if plan.strategy != Strategy::Single {
+    if default_udp && plan.strategy != Strategy::Single {
         used.extend(plan.members.iter().cloned());
     }
     c.snapshots.retain(|k, _| ids.contains(k));
     for (id, node) in &mut c.snapshots {
-        let udp = if used.contains(id) { c.udp } else { Udp::Block };
+        let udp = if used.contains(id) {
+            Udp::Proxy
+        } else {
+            Udp::Block
+        };
         *node = clean_node(Mode::Subscription, udp, node.take())?;
     }
     Ok(())
@@ -227,9 +277,11 @@ pub fn validate(c: &mut Config) -> Result<()> {
 
 pub fn overrides(c: &Config, index: usize) -> bool {
     c.macs.get(index).is_some_and(|mac| {
-        c.egress
-            .as_ref()
-            .is_some_and(|p| p.assignments.contains_key(mac))
+        !c.paused(mac)
+            && (c.private_rules(mac).is_some()
+                || c.egress
+                    .as_ref()
+                    .is_some_and(|p| p.assignments.contains_key(mac)))
     })
 }
 pub fn socks(c: &Config, i: usize) -> u16 {
@@ -338,7 +390,7 @@ pub fn configure(c: &Config, v: &mut Value) {
     for id in used.iter().filter(|k| !group_id(k)) {
         let mut node = c.snapshots[id].clone();
         node["name"] = json!(alias(id));
-        if c.udp == Udp::Proxy && node["udp"].is_null() {
+        if c.any_udp() && node["udp"].is_null() {
             node["udp"] = json!(true);
         }
         proxies.push(node);
@@ -348,16 +400,19 @@ pub fn configure(c: &Config, v: &mut Value) {
     let mut subrules = serde_json::Map::new();
     let mut listeners = vec![v["listeners"][0].clone()];
     for (i, mac) in c.macs.iter().enumerate() {
-        let Some(id) = plan.assignments.get(mac) else {
+        if !overrides(c, i) {
             continue;
-        };
+        }
+        let outlet = plan
+            .assignments
+            .get(mac)
+            .map(|id| target_alias(id))
+            .unwrap_or_else(|| "PhoneProxy".to_string());
+        let routing = c.private_rules(mac).unwrap_or(&routing);
         let rule = format!("device{i}");
-        subrules.insert(
-            rule.clone(),
-            json!(routing.compile_rules(&target_alias(id))),
-        );
+        subrules.insert(rule.clone(), json!(routing.compile_rules(&outlet)));
         listeners.push(json!({"name":format!("pp-tcp-{i}"),"type":"socks","listen":"127.0.0.1","port":socks(c,i),"udp":false,"rule":rule}));
-        if c.udp == Udp::Proxy {
+        if c.udp_for(mac) == Udp::Proxy {
             listeners.push(json!({"name":format!("pp-udp-{i}"),"type":"tproxy","listen":"::","port":udp(c,i),"udp":true,"rule":rule}));
         }
     }
@@ -440,6 +495,7 @@ mod tests {
         }
         let mut plan = Plan::default();
         plan.groups.push(Group {
+            dynamic: None,
             id: id.clone(),
             name: "test".into(),
             strategy: Strategy::UrlTest,

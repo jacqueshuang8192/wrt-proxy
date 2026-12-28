@@ -1,5 +1,6 @@
 'use strict';
 'require baseclass';
+'require phoneproxy.applications as applications';
 
 // The editor owns a draft only. The Rust backend validates and compiles it
 // when LuCI submits the same revision as the device and node settings.
@@ -40,7 +41,39 @@ const groupName = (kind,v) => names[kind]?.[v] ? v+' · '+names[kind][v] : v;
 return baseclass.extend({
 	create(h,geo,initial) {
 		const {el,icon,button,select,describe,input,field,styleControl,makeToggle,root}=h;
-		let baseline, draft, hits=[], scopeKey='';
+		let baseline, draft, shared, hits=[], scopeKey='', active='',scopeSig='';
+		const scopes=()=>[['','公共规则'],...h.devices().filter(d=>h.profiles.get(d.mac)).map(d=>[d.mac,(d.name||d.ip||'设备')+' · '+d.mac.slice(-5)])];
+		const selectScope=describe(select('rule-scope',[],''),'规则范围');
+		const context=el('div','pp-rule-context',[selectScope,button([icon('devices'),'设备策略'],'pp-link',()=>h.visit('profiles',active))]);
+		styleControl(selectScope,'devices');
+		selectScope.onchange=()=>focus(selectScope.value);
+		function focus(key){
+			active=scopes().some(([id])=>key===id)?key:'';
+			draft=active?h.profiles.get(active):shared;
+			scopeSig=scopeKey='';draw();
+			h.scopeChanged?.(active);
+		}
+		const apps=applications.create({...h,scope:()=>active,scopes,draft:()=>draft,focus,dialog,
+			enable(){draft.mode='rule';changed();},
+			set(id,action,target){
+				const i=draft.items.findIndex(r=>r.enabled&&r.kind==='GEOSITE'&&r.value===id);
+				if(action==='auto'){
+					if(i!==-1)draft.items.splice(i,1);
+				}else{
+					const next={kind:'GEOSITE',value:id,action,target,enabled:true};
+					if(i!==-1)draft.items[i]=next;
+					else{
+						if(draft.items.length>=(geo?.maxRules||64)){
+							apps.sync(true);return h.notice('当前规则已满，请先移除不需要的规则。',true);
+						}
+						draft.items.unshift(next);
+					}
+				}
+				changed();
+				apps.section.querySelector('[data-app="'+id+'"] select')?.focus({preventScroll:true});
+			}
+		},geo);
+
 		const section=el('section','pp-routing');
 		const scopeText=el('strong','');
 		const scopeHint=el('p','pp-muted');
@@ -104,11 +137,21 @@ return baseclass.extend({
 			el('div','pp-route-dns',[cnDns.label,cnHint]),
 			el('div','pp-route-network',[transport,networkLink])
 		]);
-		section.append(scope,modes,info,ruleCard,foot);
+		section.append(context,scope,modes,info,ruleCard,foot);
 		function hasCn(){
 			return draft.mode==='rule'&&draft.items.some(row=>row.enabled&&row.kind==='GEOSITE'&&row.value==='cn'&&row.action==='direct');
 		}
 		function sync(){
+			const options=scopes();
+			if(active&&(!options.some(([id])=>active===id)||h.profiles.get(active)!==draft)){
+				focus(active);return;
+			}
+			const newSig=JSON.stringify([options,active]);
+			if(scopeSig!==newSig){
+				scopeSig=newSig;
+				selectScope.replaceChildren(...options.map(([k,n])=>new Option(n,k)));selectScope.value=active;
+			}
+			apps.sync();
 			const signature=JSON.stringify(h.exits.selectionOptions());
 			if(optionsKey!==signature){
 				optionsKey=signature;
@@ -118,29 +161,34 @@ return baseclass.extend({
 				for(const node of list.querySelectorAll('[data-exit]'))node.textContent=h.exits.targetName(node.dataset.exit);
 			}
 			fallbackTarget.parentElement.hidden=draft.fallback!=='proxy';
-			const selected=h.selected(),dns=h.dns(),udp=h.udp();
-			const key=JSON.stringify([selected,dns,udp,hasCn(),draft.cnDns,draft.mode]);
+			const devices=h.devices().filter(d=>active?d.mac===active:!h.profiles.get(d.mac));
+			const selected=devices.map(d=>d.name||d.ip||d.mac);
+			const {dns,udp,paused}=h.profiles.network(active);
+			const key=JSON.stringify([active,selected,dns,udp,paused,hasCn(),draft.cnDns,draft.mode]);
 			if(scopeKey===key)return;
 			scopeKey=key;
-			scopeText.textContent=selected.length?'仅对已选的 '+selected.length+' 台设备生效':'尚未选择设备';
-			scopeHint.textContent=selected.length?selected.slice(0,3).join('、')+(selected.length>3?' 等':''):'请先在设备管理中勾选手机。';
+			scopeText.textContent=active?(paused?'独立策略 · 已暂停':'仅对当前设备生效'):'跟随公共规则 · '+selected.length+' 台设备';
+			scopeHint.textContent=selected.length?selected.slice(0,3).join('、')+(selected.length>3?' 等':''):'公共规则供跟随模式的设备和代理 DNS 使用。';
 			const udpNote=udp==='proxy'?'UDP 和 TCP 一起分流。':udp==='direct'?'公网 UDP 仍然直连。':'公网 UDP 仍然阻止。';
 			info.textContent='全局代理将跳过分流规则，已编辑的规则会保留。'+udpNote+'局域网和路由器管理地址不受影响。';
 			transport.textContent='通过 HTTP Host、TLS / QUIC 握手或已接管的 DNS 识别域名。无法识别时按 IP 和后续规则匹配。'+udpNote;
-			cnDns.box.disabled=!hasCn()||dns!=='proxy'||h.readonly;
-			cnHint.textContent=dns!=='proxy'?'当前沿用原有 DNS。开启代理 DNS 后可单独设置大陆域名。':
+			cnDns.label.hidden=!!active;
+			if(active){cnHint.textContent='所有使用代理 DNS 的设备共用一套解析器，大陆域名解析在公共规则中设置。';return;}
+			cnDns.box.disabled=!hasCn()||h.readonly;
+			cnHint.textContent=
 				!hasCn()?'启用 GeoSite 的 cn 直连规则后可用。':draft.cnDns?
 					'GeoSite 的 cn 分类使用系统 DNS，其余公网域名使用代理 DNS。域名解析与连接分流分别处理。':
 					'大陆域名也使用代理 DNS。代理节点不可用时，直连网站可能无法解析。';
 		}
 		function changed(){
+			if(active)h.profiles.set(active,draft);else shared=draft;
 			draw();
 			h.changed();
 		}
-		function dirty(){return JSON.stringify(baseline)!==JSON.stringify(draft);}
+		function dirty(){return JSON.stringify(baseline)!==JSON.stringify(shared);}
 		function updateHits(data){
 			hits=data||[];
-			const current=!dirty()&&draft.mode==='rule';
+			const current=!active&&!dirty()&&draft.mode==='rule';
 			let no=0;
 			for(const [i,element] of Array.from(list.querySelectorAll('.pp-hit-value')).entries()){
 				const enabled=draft.items[i]?.enabled;
@@ -159,7 +207,7 @@ return baseclass.extend({
 			fallback.value=draft.fallback;
 			fallbackTarget.value=draft.fallbackTarget||'';
 			cnDns.box.checked=draft.cnDns;
-			caption.textContent=dirty()?'应用修改后，命中次数将重新统计。':'从上到下依次匹配，命中后不再继续。计数从本次启动开始。';
+			caption.textContent=active?'按顺序匹配。独立规则的实际命中请查看该设备的连接日志。':dirty()?'应用修改后，命中次数将重新统计。':'从上到下依次匹配，命中后不再继续。计数从本次启动开始。';
 			list.replaceChildren();
 			tableHead.hidden=!draft.items.length;
 			if(!draft.items.length)list.append(el('p','pp-no-rules','还没有分流规则，所有受管连接将使用下方的默认出口。'));
@@ -311,10 +359,15 @@ return baseclass.extend({
 		}
 		function reset(value){
 			baseline=clone(value);
-			draft=clone(value);
-			hits=[];scopeKey='';draw();
+			shared=clone(value);
+			if(!h.profiles.get(active))active='';
+			draft=active?h.profiles.get(active):shared;
+			hits=[];scopeKey=scopeSig='';draw();
 		}
 		reset(initial);
-		return {section,reset,sync,updateHits,dirty,value:()=>clone(draft),localDns:()=>hasCn()&&draft.cnDns};
+		return {section,apps:apps.section,reset,sync,updateHits,dirty,focus,scope:()=>active,
+			value:mac=>clone(mac&&h.profiles.get(mac)||shared),
+			all:()=>[shared,...h.devices().map(d=>h.profiles.get(d.mac)).filter(Boolean)],
+			localDns:()=>shared.mode==='rule'&&shared.cnDns&&shared.items.some(row=>row.enabled&&row.kind==='GEOSITE'&&row.value==='cn'&&row.action==='direct')};
 	}
 });

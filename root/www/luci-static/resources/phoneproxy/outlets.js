@@ -2,13 +2,14 @@
 'require baseclass';
 'require rpc';
 'require phoneproxy.groups as groups';
+'require phoneproxy.subscriptions as subscriptions';
 
 const declare=(method,params)=>rpc.declare({object:'phoneproxy',method,params});
 const getNodes=declare('nodes',['id']);
-const pull=declare('subscribe',['url','cached','allowHttp','id']);
+const pull=declare('subscribe',['url','cached','allowHttp','id','preview']);
 const manage=declare('manage',['id','op','label','token','batch','skip']);
 const benchmark=declare('benchmark',['token','index','mode','batch']);
-const simulate=declare('match',['target','ip','port','network','mac','routing']);
+const simulate=declare('match',['target','ip','port','network','mac','routing','options']);
 const choices=[
 	['single','单节点','只使用主节点'],
 	['url-test','自动择优','根据定时 HTTPS 测量选择低延迟的可用节点'],
@@ -47,7 +48,7 @@ return baseclass.extend({
 		let lastView='', lastHealth='';
 		const primaryId=()=>primary?.id || (h.mode()==='subscription'?cfg.primaryId||catalogs.find(c=>c.currentId)?.currentId:null);
 		const primaryName=()=>primary?.name || h.nodeName() || '未设置主节点';
-		const activeCatalog=()=>catalogs.find(c=>c.source.id===cfg.subscription?.id||c.currentId);
+		const activeCatalog=()=>catalogs.find(c=>c.source.id===cfg.subscription?.id)||catalogs.find(c=>c.currentId);
 		const all=()=>catalogs.flatMap(c=>c.nodes.map(n=>({...n,source:sourceName(c.source),test:c.tests?.[n.id],token:c.token})));
 		const entries=()=>{
 			const list=all();
@@ -68,7 +69,7 @@ return baseclass.extend({
 				el('div','pp-row',[button('取消','pp-secondary',close),confirm]));
 			root.append(d);
 			d.addEventListener('close',()=>d.remove(),{once:true});
-			d.showModal();
+			d.showModal();return d;
 		}
 
 		// Saving a feed is independent of choosing an outbound. The browser
@@ -106,11 +107,15 @@ return baseclass.extend({
 		});
 		const feedback=el('div','pp-sub-feedback');feedback.setAttribute('role','status');
 		const tools=el('div','pp-sub-buttons',[submit,cancelInput]);
-		const sub=el('div','pp-subscription',[sourceRow,sourceInfo,urlField,caution,tools,feedback]);
+		const smart=subscriptions.create({...h,stamp,dialog,feed:()=>current,adding:()=>adding,draw:drawNodes,
+			disabled:()=>working||testing||readonly,replaceLocal,tell,protectedIds,
+			refresh(){syncSource();drawNodes();refreshPlan(true);h.changed();}});
+		const sub=el('div','pp-subscription',[sourceRow,sourceInfo,urlField,caution,tools,smart.info,feedback]);
 		function sourceMeta(){return current?.source || cfg.subscription;}
 		function plain(){return adding?/^http:\/\//i.test(url.value.trim()):sourceMeta()?.scheme==='http';}
 		function tell(text,bad=false){feedback.textContent=text;feedback.dataset.error=bad?'yes':'no';}
 		function syncSource(reset=true){
+			smart.sync();
 			const meta=sourceMeta();
 			if(reset)allow.box.checked=false;
 			sourceRow.hidden=!catalogs.length&&!meta;
@@ -151,8 +156,14 @@ return baseclass.extend({
 			if(plain()&&!confirmed&&!allow.box.checked){allow.box.focus();return;}
 			working=true;syncSource(false);h.busyChanged();tell('正在拉取并验证订阅…');
 			try{
-				const r=await pull(address,false,plain(),adding?'':current?.source.id||'');
+				const r=await pull(address,false,plain(),adding?'':current?.source.id||'',true);
 				if(!r?.ok)throw new Error(r?.error||'订阅拉取失败。');
+				if(r.preview){
+					const feed=catalogs.find(c=>c.source.id===r.id);
+					if(!feed)throw new Error('订阅列表已更改，请刷新。');
+					url.value='';adding=false;current=feed;tell('');
+					await smart.update(feed,r);return;
+				}
 				const c=await L.resolveDefault(getNodes(r.source.id),null);
 				current=c?.ok?c:r;
 				catalogs=[current,...catalogs.filter(x=>x.source.id!==r.source.id)];
@@ -173,15 +184,15 @@ return baseclass.extend({
 
 		const search=describe(input('sub-search','搜索节点或协议','search'),'搜索已保存节点');
 		const query=search;
-		const order=describe(select('node-order',[['source','原始顺序'],['delay','延迟优先'],['speed','速度优先']],'source'),'节点排序');
+		const order=describe(select('node-order',[['source','原始顺序'],['delay','延迟优先'],['speed','速度优先'],['score','稳定优先']],'source'),'节点排序');
 		const batch=button('全部测速','pp-secondary',()=>{if(testing){cancel=true;batch.disabled=true;progress.textContent='当前节点测完后停止';}else runTests(listNodes());});
 		const testMode=describe(select('speed-mode',[['quick','快速检测'],['standard','标准测速'],['deep','深度测速']],'standard'),'测速方式');
-		const toolbar=el('div','pp-node-toolbar',[query,order,testMode,batch]);
+		const toolbar=el('div','pp-node-toolbar',[query,order,testMode,smart.favorites,batch]);
 		styleControl(testMode,null);
 		const prune=button([icon('trash'),'清理不可用节点'],'pp-secondary pp-prune',()=>runTests(current.nodes,true));
-		const recover=button('恢复已清理','pp-secondary pp-restore',undoCleanup);
-		const pruneTools=el('div','pp-clean-tools',[prune,recover]);
-		const cleanup=el('div','pp-cleanup',[el('p','pp-muted','复测本订阅的全部节点。双站失败时移入回收站，主节点和已引用的节点会保留。'),pruneTools]);
+		const recover=button('恢复已清理','pp-secondary pp-restore',smart.recover);
+		const pruneTools=el('div','pp-clean-tools',[smart.dedup,prune,recover]);
+		const cleanup=el('div','pp-cleanup',[el('p','pp-muted','双站复测失败后移入回收站，保留收藏和已引用的节点。'),pruneTools]);
 		const testHint=el('p','pp-muted pp-bench-info');
 		testMode.onchange=()=>{testHint.textContent=({quick:'只检查连通性和延迟，不下载测速样本。',standard:'每个可用节点下载 256 KiB 样本并检测出口 IP。',deep:'重复测量延迟并显示波动范围，下载 1 MiB 样本并检测出口 IP。'})[testMode.value];};
 		testMode.onchange();
@@ -189,7 +200,7 @@ return baseclass.extend({
 		const progress=el('p','pp-muted');
 		progress.setAttribute('role','status');
 		const rows=el('div','pp-node-rows');
-		const heading=el('div','pp-node-row pp-node-head',['节点 / 协议','延迟','下载速度','出口 IP','操作'].map(v=>el('span','',v)));
+		const heading=el('div','pp-node-row pp-node-head',['节点 / 协议','稳定性','延迟','下载速度','出口 IP','操作'].map(v=>el('span','',v)));
 		const goPlan=button(['配置出口策略',icon('arrow')],'pp-link',()=>h.visit('outlets'));
 		const savedTitle=el('h3','','已保存节点');
 		const nodePanel=el('section','pp-node-panel',[el('div','pp-section-head',[savedTitle,goPlan]),cleanup,toolbar,progress,
@@ -197,8 +208,9 @@ return baseclass.extend({
 		sub.append(nodePanel);
 		function listNodes(){
 			const needle=query.value.trim().toLowerCase();
-			const nodes=(current?.nodes||[]).filter(n=>nodeText(n).toLowerCase().includes(needle));
+			const nodes=(current?.nodes||[]).filter(n=>(!smart.starred()||n.favorite)&&nodeText(n).toLowerCase().includes(needle));
 			const tests=current?.tests||{};
+			if(order.value==='score')nodes.sort((a,b)=>(tests[b.id]?.score??-1)-(tests[a.id]?.score??-1));
 			if(order.value==='delay')nodes.sort((a,b)=>(tests[a.id]?.ms??Infinity)-(tests[b.id]?.ms??Infinity));
 			if(order.value==='speed')nodes.sort((a,b)=>(tests[b.id]?.mbps??-1)-(tests[a.id]?.mbps??-1));
 			return nodes;
@@ -212,7 +224,7 @@ return baseclass.extend({
 			prune.disabled=recover.disabled=readonly||working||testing;
 			testMode.disabled=working||testing;
 			recover.hidden=!current.removed;
-			recover.textContent='恢复已清理 ('+(current.removed||0)+')';
+			recover.textContent='回收站 ('+(current.removed||0)+')';
 			savedTitle.textContent='已保存节点 · '+current.nodes.length;
 			batch.disabled=readonly||working||(!testing&&!nodes.length)||cancel;
 			batch.replaceChildren(icon(testing?'loader':'pulse'),testing?'停止测速':query.value?'测速筛选结果':'全部测速');
@@ -241,7 +253,7 @@ return baseclass.extend({
 				if(t?.jitter!=null&&t?.attempts>=3)latency.append(el('small','pp-muted','波动 '+t.jitter+' ms'));
 				latency.dataset.grade=grade(t);latency.title=t?stamp(t.time)+' · '+t.detail:'';
 				const row=el('div','pp-node-row',[
-					el('div','pp-condition',[el('strong','',n.name),el('span','pp-muted',n.type.toUpperCase()+(t?' · '+stamp(t.time):''))]),
+					el('div','pp-node-ident',[smart.star(n),el('div','pp-condition',[el('strong','',n.name),el('span','pp-muted',n.type.toUpperCase()+(t?' · '+stamp(t.time):''))])]),smart.score(t),
 					latency,el('span','pp-speed',t?.mbps!=null?t.mbps+' Mbps'+(t.sampleTime&&t.sampleTime!==t.time?'（上次）':''):'—'),
 					el('span','pp-exit-ip',t?.exit||'—'),el('div','pp-row',[one,pick])
 				]);
@@ -252,14 +264,15 @@ return baseclass.extend({
 			rows.replaceChildren(frag);rows.scrollTop=scroll;
 		}
 		function protectedIds(){
-			const rules=h.routing();
+			const rules=h.policies();
 			const ids=new Set([primaryId(),cfg.primaryId,...(cfg.savedNodes||[]).map(n=>n.id),
 				...plan.members,...Object.values(plan.assignments),
-				...plan.groups.flatMap(g=>g.members),rules?.fallbackTarget,...(rules?.items||[]).map(i=>i.target)]);
+				...plan.groups.flatMap(g=>g.members),...rules.flatMap(r=>[r?.fallbackTarget,...(r?.items||[]).map(i=>i.target)])]);
 			return [...ids].filter(id=>id&&!id.startsWith('group-'));
 		}
-		async function replaceLocal(feed,operation,nonce=''){
-			const result=await manage(feed.source.id,operation,'',feed.token,nonce,JSON.stringify(protectedIds()));
+		async function replaceLocal(feed,operation,nonce='',label=''){
+			if(current!==feed||readonly)throw new Error('订阅选择已变化，请刷新列表。');
+			const result=await manage(feed.source.id,operation,label,feed.token,nonce,JSON.stringify(protectedIds()));
 			if(!result.ok)throw new Error(result.error||'订阅库未修改。');
 			const updated=await getNodes(feed.source.id);
 			if(!updated.ok)throw new Error('已修改本地列表，请刷新页面。');
@@ -271,15 +284,6 @@ return baseclass.extend({
 			current=updated;
 			query.value='';query.dispatchEvent(new Event('pp-reset'));
 			return result.changed;
-		}
-		async function undoCleanup(){
-			if(working||testing||readonly||!current?.removed)return;
-			working=true;syncSource();h.busyChanged();drawNodes();
-			try{
-				const count=await replaceLocal(current,'restore');
-				progress.textContent='已恢复 '+count+' 个节点，当前设备出口没有变化。';
-			}catch(e){progress.textContent=e.message||'恢复失败。';}
-			finally{working=false;syncSource();drawNodes();refreshPlan(true);h.busyChanged();}
 		}
 		async function runTests(nodes,clean=false){
 			if(working||testing||readonly||!current||!nodes.length)return;
@@ -299,7 +303,7 @@ return baseclass.extend({
 				if(clean){
 					if(cancel||!root.isConnected||done!==nodes.length){progress.textContent='已停止复测，没有清理任何节点。';return;}
 					const removed=await replaceLocal(feed,'prune',nonce);
-					progress.textContent='复测 '+done+' 个，清理 '+removed+' 个，保留 '+(done-removed)+' 个。'+(removed?'可点击「恢复已清理」撤销。':'');
+					progress.textContent='复测 '+done+' 个，清理 '+removed+' 个，保留 '+(done-removed)+' 个。'+(removed?'可在回收站恢复。':'');
 				}else progress.textContent=(cancel?'已停止':'测速完成')+' · '+done+' 个节点，'+ok+' 个通过，'+(done-ok)+' 个未通过';
 			}catch(e){progress.textContent=e.message||'未完成检测，原列表保持不变。';}
 			finally{testing=false;cancel=false;running='';syncSource();drawNodes();refreshPlan(true);h.busyChanged();}
@@ -341,7 +345,7 @@ return baseclass.extend({
 		]);
 		deviceCard.append(button([icon('panels'),'管理代理组',icon('chevron')],'pp-link pp-group-link',()=>h.visit('groups')));
 		section.append(linked,deviceCard);
-		const groupPage=groups.create({...h,plan:()=>plan,status:()=>status,nodes:entries,confirm:dialog,choices,
+		const groupPage=groups.create({...h,plan:()=>plan,status:()=>status,sources:()=>catalogs.map(c=>[c.source.id,sourceName(c.source)]),nodes:entries,confirm:dialog,choices,
 			intervals,tolerances,newId,strategyName,commit:value=>{plan.groups=value;planChange();}});
 		function selectionOptions(){
 			return {groups:plan.groups.map(g=>[g.id,g.name+' · '+strategyName(g.strategy)]),
@@ -459,9 +463,11 @@ return baseclass.extend({
 			if(selected.strategy!=='single'&&!selected.members.length){
 				h.visit('outlets');memberSelect.focus();throw new Error('请至少加入一个备用或负载均衡节点。');
 			}
-			if(h.udp()==='proxy'){
-				const used=[...Object.values(selected.assignments),...(selected.strategy==='single'?[]:selected.members)];
-				const rules=h.routing();
+			for(const d of h.selected()){
+				if(h.network(d.mac).paused||h.network(d.mac).udp!=='proxy')continue;
+				const binding=selected.assignments[d.mac];
+				const used=binding?[binding]:selected.strategy==='single'?[]:[...selected.members];
+				const rules=h.routing(d.mac);
 				if(rules.mode==='rule')used.push(...rules.items.filter(r=>r.enabled).map(r=>r.target),rules.fallbackTarget);
 				for(const g of selected.groups)if(used.includes(g.id))used.push(...g.members);
 				const bad=entries().find(n=>used.includes(n.id)&&!n.udp);
@@ -488,6 +494,23 @@ return baseclass.extend({
 			return strategyName(plan.strategy);
 		}
 		return {sub,section,url,reset,validate,predicted,selectionOptions,addChoices,targetName,groups:groupPage.section,primary:()=>primary,wait:()=>working||testing,
+			catalogs(items){
+				const id=current?.source.id;
+				catalogs=items;current=items.find(s=>s.source.id===id)||items[0];
+				syncSource();drawNodes();refreshPlan(true);
+			},
+			adopt(next){
+				// Only an unchanged dynamic group may receive an automatic member update.
+				for(const g of plan.groups){
+					if(!g.dynamic)continue;
+					const old=cfg.egress.groups.find(x=>x.id===g.id);
+					const updated=next.egress.groups.find(x=>x.id===g.id);
+					if(updated&&JSON.stringify(g)===JSON.stringify(old))g.members=copy(updated.members);
+				}
+				cfg=next;refreshPlan(true);
+			},
+			assigned:mac=>plan.assignments[mac]||'',
+			assign(mac,id){if(id)plan.assignments[mac]=id;else delete plan.assignments[mac];refreshPlan(true);},
 			feedDirty:()=>!!primary||!!url.value.trim(),
 			dirty:()=>JSON.stringify(planValue())!==JSON.stringify(cfg.egress||defaults()),
 			onMode(){syncSource();drawNodes();},
@@ -516,9 +539,9 @@ return baseclass.extend({
 		const run=button([icon('pulse'),'测试规则'],'pp-secondary',async()=>{
 			if(!target.value.trim()||!port.value||!port.checkValidity()){result.hidden=false;result.textContent='请填写域名或 IP 和有效端口。';return;}
 			run.disabled=true;
-			const key=JSON.stringify(h.policy());
+			const key=JSON.stringify(h.policy(device.value));
 			try{
-				const r=await simulate(target.value.trim(),ip.value.trim(),Number(port.value),protocol.value,'',key);
+				const r=await simulate(target.value.trim(),ip.value.trim(),Number(port.value),protocol.value,device.value,key,JSON.stringify(h.network(device.value)));
 				if(!r.ok)throw new Error(r.error);
 				const action={direct:'直连',proxy:'代理',reject:'拒绝',dns:'DNS 接管'}[r.action]||'待确认';
 				result.textContent=action+(r.action==='proxy'?' → '+(r.outlet?h.targetName(r.outlet):h.predicted(device.value)):'')+' · '+(r.rank?'第 '+r.rank+' 条 · ':'')+r.rule+
@@ -530,16 +553,16 @@ return baseclass.extend({
 		for(const ctl of [target,ip,protocol,port]){styleControl(ctl,null);ctl.oninput=()=>result.hidden=true;}
 		target.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();run.click();}};
 		const box=el('section','pp-section pp-match',[el('div','pp-section-head',[el('h3','','规则测试'),device]),
-			el('p','pp-muted','使用规则草稿和已保存的网络选项离线预览，不访问测试地址。实际连接以日志为准。'),fields,result]);
+			el('p','pp-muted','使用所选设备的分流与网络草稿离线预览，不访问测试地址。实际连接以日志为准。'),fields,result]);
 		styleControl(device,'devices');
 		device.onchange=()=>{result.hidden=true;};
 		let old='';
-		return {box,sync(){
-			const devices=h.selected(),signature=JSON.stringify([devices,h.policy(),devices.map(d=>h.predicted(d.mac))]);
+		return {box,focus(key){device.value=key;result.hidden=true;},sync(){
+			const devices=h.selected(),signature=JSON.stringify([devices,h.policy(device.value),h.network(device.value),devices.map(d=>h.predicted(d.mac))]);
 			if(signature===old)return;
 			old=signature;
 			const current=device.value;
-			device.replaceChildren(new Option('默认出口',''),...devices.map(d=>new Option(d.name||d.ip||d.mac,d.mac)));
+			device.replaceChildren(new Option('公共规则',''),...devices.map(d=>new Option(d.name||d.ip||d.mac,d.mac)));
 			if(devices.some(d=>d.mac===current))device.value=current;
 			result.hidden=true;
 		}};

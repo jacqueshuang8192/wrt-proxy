@@ -34,6 +34,8 @@ pub struct Config {
     pub enabled: bool,
     pub device: String,
     pub macs: Vec<String>,
+    #[serde(default)]
+    pub profiles: Option<crate::profiles::Profiles>,
     pub mode: Mode,
     pub udp: Udp,
     pub dns: Dns,
@@ -64,6 +66,7 @@ impl Default for Config {
             enabled: false,
             device: "br-lan".into(),
             macs: Vec::new(),
+            profiles: Some(Default::default()),
             mode: Mode::Mihomo,
             udp: Udp::Block,
             dns: Dns::Router,
@@ -205,6 +208,7 @@ impl Config {
             }
         }
         self.macs = unique;
+        self.validate_profiles()?;
         if self.enabled && self.macs.is_empty() {
             return Err("至少选择一台设备后才能启用。");
         }
@@ -212,7 +216,7 @@ impl Config {
             return Err("启用断线保护时不能允许 UDP 直连。");
         }
         if let Some(n) = self.node.take() {
-            self.node = Some(clean_node(self.mode, self.udp, n)?);
+            self.node = Some(clean_node(self.mode, self.main_udp(), n)?);
         } else if self.enabled {
             return Err("请填写代理或选择一个 Mihomo 节点。");
         }
@@ -229,6 +233,9 @@ impl Config {
         // Old browser tabs don't submit this field. Keep the saved policy.
         if self.routing.is_none() {
             self.routing.clone_from(&old.routing);
+        }
+        if self.profiles.is_none() {
+            self.profiles.clone_from(&old.profiles);
         }
         crate::subscription::resolve(&mut self, old)?;
         if self.node.is_none() && self.mode == old.mode {
@@ -289,7 +296,7 @@ impl Config {
             .filter(Value::is_object)
             .ok_or("节点缺失。")?;
         out["name"] = json!("PhoneProxy");
-        if self.udp == Udp::Proxy && out["udp"].is_null() {
+        if self.main_udp() == Udp::Proxy && out["udp"].is_null() {
             out["udp"] = json!(true);
         }
         let mut v = json!({
@@ -298,10 +305,10 @@ impl Config {
             "find-process-mode":"off","ipv6":true,"mode":"rule","profile":{"store-selected":false},
             "proxies":[out]
         });
-        if self.udp == Udp::Proxy {
+        if self.any_udp() {
             v["tproxy-port"] = json!(17942);
         }
-        if self.dns == Dns::Proxy {
+        if self.any_dns() {
             v["dns"] = json!({
                 "enable":true, "listen":":17953","ipv6":true,"enhanced-mode":"redir-host",
                 "respect-rules":true,"proxy-server-nameserver":["system"],
@@ -309,7 +316,12 @@ impl Config {
                 "nameserver-policy":{"+.lan":"system","+.home.arpa":"system","+.local":"system"}
             });
         }
-        self.routing.clone().unwrap_or_default().configure(&mut v);
+        self.features().configure(&mut v);
+        v["rules"] = json!(self
+            .routing
+            .clone()
+            .unwrap_or_default()
+            .compile_rules("PhoneProxy"));
         crate::egress::configure(self, &mut v);
         v["log-level"] = json!("info");
         Ok(v)

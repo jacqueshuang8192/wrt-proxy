@@ -222,7 +222,7 @@ impl Routing {
     fn uses(&self, kind: &str) -> bool {
         self.enabled().any(|r| r.kind == kind)
     }
-    fn domestic_dns(&self) -> bool {
+    pub(crate) fn domestic_dns(&self) -> bool {
         self.cn_dns
             && self
                 .enabled()

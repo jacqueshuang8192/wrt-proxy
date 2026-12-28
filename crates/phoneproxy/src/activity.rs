@@ -102,6 +102,7 @@ pub struct Book {
     previous_udp: HashMap<String, (u64, u64)>,
     groups: HashMap<String, String>,
     policy: Routing,
+    private: HashMap<String, Routing>,
     labels: std::collections::BTreeMap<String, String>,
     items: VecDeque<Entry>,
     next: u64,
@@ -117,6 +118,12 @@ impl Book {
     pub fn set_policy(&mut self, c: &Config) {
         self.primary_alias = c.primary_id.as_deref().map(crate::egress::alias);
         self.policy = c.routing.clone().unwrap_or_default();
+        self.private = c
+            .macs
+            .iter()
+            .filter(|m| !c.paused(m))
+            .filter_map(|m| c.private_rules(m).map(|r| (m.clone(), r.clone())))
+            .collect();
         self.labels = crate::egress::names(c);
         self.groups.clear();
         if let Some(p) = &c.egress {
@@ -134,6 +141,7 @@ impl Book {
         self.next = self.next.wrapping_add(1);
         let meter = Arc::new(Meter::default());
         self.traffic.watch(meter.clone(), mac, !flow.is_empty());
+        let policy = self.private.get(mac).unwrap_or(&self.policy);
         self.items.push_front(Entry {
             stamp: now(),
             id: self.next,
@@ -144,10 +152,10 @@ impl Book {
             meter: meter.clone(),
             node: None,
             group: None,
-            decision: if self.policy.active() {
+            decision: if policy.active() {
                 None
             } else {
-                self.policy.decision("Match", "", "PhoneProxy")
+                policy.decision("Match", "", "PhoneProxy")
             },
         });
         self.items.truncate(COUNT);
@@ -210,11 +218,6 @@ impl Book {
             if meta["network"] != "udp" || meta["type"] != "TProxy" {
                 continue;
             }
-            let decision = self.policy.decision(
-                row["rule"].as_str().unwrap_or_default(),
-                row["rulePayload"].as_str().unwrap_or_default(),
-                row["chains"][0].as_str().unwrap_or_default(),
-            );
             let Some(src) = meta["sourceIP"]
                 .as_str()
                 .and_then(|s| s.parse::<IpAddr>().ok())
@@ -234,6 +237,11 @@ impl Book {
             }) else {
                 continue;
             };
+            let decision = self.private.get(mac).unwrap_or(&self.policy).decision(
+                row["rule"].as_str().unwrap_or_default(),
+                row["rulePayload"].as_str().unwrap_or_default(),
+                row["chains"][0].as_str().unwrap_or_default(),
+            );
             let Some(id) = row["id"]
                 .as_str()
                 .filter(|i| !i.is_empty() && i.len() <= 80)
@@ -352,7 +360,23 @@ pub fn observe_decisions(stdout: impl Read, book: Journal) {
             continue;
         }
         let Ok(mut b) = book.lock() else { break };
-        let Some((port, decision)) = b.policy.tcp_decision(line) else {
+        let Some(port) = line
+            .split_once(" --> ")
+            .and_then(|(head, _)| head.rsplit_once("127.0.0.1:"))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+        else {
+            continue;
+        };
+        let Some(index) = b
+            .items
+            .iter()
+            .position(|e| e.flow.is_empty() && e.meter.port.load(Relaxed) == port)
+        else {
+            continue;
+        };
+        let policy = b.private.get(&b.items[index].mac).unwrap_or(&b.policy);
+        let Some((_, decision)) = policy.tcp_decision(line).filter(|(p, _)| *p == port) else {
             continue;
         };
         let key = line
@@ -370,11 +394,8 @@ pub fn observe_decisions(stdout: impl Read, book: Journal) {
         let node = b.labels.get(key).cloned();
         let group = b.groups.get(outer).cloned();
         let primary = b.primary_alias.clone();
-        if let Some(row) = b
-            .items
-            .iter_mut()
-            .find(|e| e.flow.is_empty() && e.meter.port.load(Relaxed) == port)
         {
+            let row = &mut b.items[index];
             row.decision = Some(decision);
             mark_outlet(&row.meter, key, node.as_deref(), primary.as_deref());
             row.node = node;
@@ -515,6 +536,7 @@ pub(crate) fn temporary(
     // The exit test must traverse the chosen node even if the user's
     // ordinary rules would select DIRECT or REJECT for this hostname.
     test_config.routing = None;
+    test_config.profiles = None;
     test_config.egress = None;
     test_config.snapshots.clear();
     let mut cfg = test_config.mihomo()?;
@@ -568,6 +590,8 @@ pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
         let mut draft = c.clone();
         draft.mode = crate::config::Mode::Subscription;
         draft.egress = Some(Default::default());
+        draft.profiles = Some(Default::default());
+        draft.routing = Some(Default::default());
         draft.enabled = false;
         draft.udp = crate::config::Udp::Block;
         draft.selection =
@@ -653,6 +677,29 @@ mod tests {
         assert_eq!(record["entries"][0]["node"], "primary");
         assert_eq!(record["entries"][0]["route"], "proxy");
         assert!(!record.to_string().contains("hidden.example"));
+    }
+    #[test]
+    fn private_rules_apply_to_tcp_and_udp_logs() {
+        let mut c = crate::config::tests::sample();
+        let mac = c.macs[0].clone();
+        c.profiles =
+            Some(serde_json::from_value(json!({&mac:{"routing":{"mode":"rule"}}})).unwrap());
+        let journal = Book::journal(&c);
+        let meter = journal
+            .lock()
+            .unwrap()
+            .tcp(&mac, "192.168.1.4".parse().unwrap(), None);
+        meter.port.store(41022, Relaxed);
+        observe_decisions(
+            &b"[TCP] 127.0.0.1:41022 --> hidden.example:443 match GeoSite(cn) using DIRECT\n"[..],
+            journal.clone(),
+        );
+        let mut b = journal.lock().unwrap();
+        b.udp(&[json!({"metadata":{"network":"udp","type":"TProxy","sourceIP":"192.168.1.4","destinationIP":"198.51.100.2"},"id":"udp1","rule":"GeoSite","rulePayload":"cn","chains":["DIRECT"]})],&HashMap::new(),&[mac]);
+        for e in b.snapshot()["entries"].as_array().unwrap() {
+            assert_eq!(e["route"], "direct");
+            assert_eq!(e["rule"], "GEOSITE,cn");
+        }
     }
     #[test]
     fn no_false_positive() {

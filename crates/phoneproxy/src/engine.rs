@@ -1,6 +1,6 @@
 //! The procd worker owns its table, its child and exactly the policy routes
 //! recorded in the private runtime directory. Never flush fw4 or other PBR.
-use crate::config::{valid_device, Config, Result, Udp};
+use crate::config::{valid_device, Config, Result};
 use crate::ports::Listeners;
 use crate::rules::{self, MARK, PRIORITY, ROUTE};
 use crate::system::{self as sys, exec, output, path, write};
@@ -88,9 +88,7 @@ pub fn protect() -> Result<()> {
 
 fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
     sys::private_dir(dir)?;
-    if let Some(policy) = &c.routing {
-        policy.link_data(dir)?;
-    }
+    c.features().link_data(dir)?;
     write(
         &dir.join("config.yaml"),
         &serde_json::to_vec(&c.mihomo()?).map_err(|_| sys::WRITE_ERROR)?,
@@ -103,11 +101,7 @@ fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
         return Err(NFT_ERR);
     }
     if !nft(&active, true) {
-        return Err(if c.udp == Udp::Proxy {
-            TPROXY_ERR
-        } else {
-            NFT_ERR
-        });
+        return Err(if c.any_udp() { TPROXY_ERR } else { NFT_ERR });
     }
     if c.protect {
         let lock = dir.join("block.nft");
@@ -272,7 +266,7 @@ fn reconcile(c: &Config) -> Result<bool> {
     if !Path::new("/sys/class/net").join(&c.device).is_dir() {
         return Err("正在等待入站设备恢复，请检查 LAN 网桥。");
     }
-    if c.udp == Udp::Proxy && repair_routes(&c.device)? {
+    if c.any_udp() && repair_routes(&c.device)? {
         changed = true;
     }
     Ok(changed)
@@ -445,7 +439,7 @@ fn launch(signals: &mut Signals) -> Result<()> {
     if Listeners::read(&ports).busy() {
         return Err(PORT_ERR);
     }
-    if c.udp == Udp::Proxy {
+    if c.any_udp() {
         add_routes(&c.device)?;
     }
     install_owned("owns_table", rules::TABLE, &live.join("guard.nft"))?;
@@ -530,6 +524,7 @@ pub fn same_topology(old: &Config, next: &Config) -> bool {
         && old.dns == next.dns
         && old.protect == next.protect
         && rules::ports(old) == rules::ports(next)
+        && rules::traffic(old, false) == rules::traffic(next, false)
 }
 
 pub fn reload(c: &Config) -> Result<()> {
@@ -543,9 +538,7 @@ pub fn reload(c: &Config) -> Result<()> {
         return Err(ERR);
     }
     let dir = path("live");
-    if let Some(r) = &c.routing {
-        r.link_data(&dir)?;
-    }
+    c.features().link_data(&dir)?;
     write(
         &dir.join("config.yaml"),
         &serde_json::to_vec(&c.mihomo()?).map_err(|_| sys::WRITE_ERROR)?,
@@ -619,7 +612,10 @@ pub fn status() -> Value {
     let mut ruleset = String::new();
     if state == "running" {
         ruleset = output("nft", &["list", "table", "inet", rules::TABLE]).unwrap_or_default();
-        if core_pid().is_none() || !ruleset.contains("pp_tcp") || want_lock && !protected {
+        if core_pid().is_none()
+            || !ruleset.contains("chain selected_nat")
+            || want_lock && !protected
+        {
             state = "lost".into();
             error = "代理进程或规则已丢失，正在等待恢复。".into();
         } else {
@@ -628,7 +624,9 @@ pub fn status() -> Value {
     }
     let mut clients = serde_json::Map::new();
     let mut group = Value::Null;
+    let mut revision = None;
     if let Ok(cfg) = sys::load() {
+        revision = Some(cfg.revision);
         if state == "running" {
             group = crate::egress::status(&cfg);
         }
@@ -636,7 +634,7 @@ pub fn status() -> Value {
             clients.insert(mac.clone(), rules::counts(&ruleset, Some(i)));
         }
     }
-    json!({"state":state,"group":group,"error":error,"core":sys::core_path().unwrap_or_default(),
+    json!({"state":state,"revision":revision,"feedEvent":sys::text("feed-event"),"dynamic":crate::dynamic::status(),"group":group,"error":error,"core":sys::core_path().unwrap_or_default(),
         "counts":rules::counts(&ruleset,None),"perDevice":clients,"protected":protected,"tproxy":tproxy(),
         "lastRepair":sys::text("repaired").parse::<u64>().ok(),
         "backend":"rust","version":env!("CARGO_PKG_VERSION")})

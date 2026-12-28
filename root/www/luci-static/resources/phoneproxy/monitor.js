@@ -28,9 +28,9 @@ return baseclass.extend({
 		let probingResult=null, testingRevision=null, clearConfirm=false;
 		const label = mac => {
 			const d=clients.find(d=>d.mac===mac);
-			return d?.name || d?.ip || mac;
+			return cfg.profiles?.[mac]?.alias || d?.name || d?.ip || mac;
 		};
-		const inScope = row => cfg.macs.includes(row.mac);
+		const inScope = row => cfg.macs.includes(row.mac)&&!cfg.profiles?.[row.mac]?.paused;
 		const cards=el('div','pp-cards');
 		const numbers={},details={};
 		for(const [id,text,glyph] of [['devices','代理设备','devices'],['ok','已回传','circleCheck'],['problem','异常连接','alert'],['down','下行数据','download']]) {
@@ -112,7 +112,7 @@ return baseclass.extend({
 				const amount=rows.filter(r=>r.mac===mac).reduce((sum,r)=>sum+r.download,0);
 				const glyph=el('span','pp-avatar',icon(device?.wifi?'phone':'devices'));
 				const history=last && when-last.last<120;
-				const outcome=status.state!=='running'?'已停用':history?(routeText[last.route]||'待确认')+' · '+verdictText[last.state]:
+				const outcome=cfg.profiles?.[mac]?.paused?'已暂停':status.state!=='running'?'已停用':history?(routeText[last.route]||'待确认')+' · '+verdictText[last.state]:
 					last?'近期无连接':device?.wifi?'已关联':device?.reachable?'近期可达':device?'未确认在线':'离线保留';
 				const row=button([
 					glyph,el('span','pp-peer-desc',[el('strong','',label(mac)),el('span','pp-muted',device?.ip||mac)]),
@@ -280,13 +280,13 @@ return baseclass.extend({
 		function render(){
 			const active=status.state==='running';
 			const labels=rows.reduce((a,row)=>{a[verdict(row)]++;a.download+=row.download;return a;},{ok:0,pending:0,problem:0,idle:0,rejected:0,download:0});
-			const online=clients.filter(c=>cfg.macs.includes(c.mac)&&(c.wifi||c.reachable)).length;
+			const online=clients.filter(c=>inScope(c)&&(c.wifi||c.reachable)).length;
 			const latest=rows.find(r=>r.state==='received');
 			const recentRows=rows.filter(r=>when-r.last<120);
 			const key=JSON.stringify([cfg.revision,status.state,status.group?.current,status.protected,available,Math.floor(when/5),range.value,rows,clients.map(c=>[c.mac,c.ip,c.name,c.wifi,c.reachable])]);
 			if(boardKey!==key){
 				boardKey=key;
-				numbers.devices.textContent=String(cfg.macs.length);
+				numbers.devices.textContent=String(cfg.macs.filter(mac=>!cfg.profiles?.[mac]?.paused).length);
 				details.devices.textContent=active?online+' 台近期在线':'代理未启用';
 				numbers.ok.textContent=String(labels.ok);
 				const from=kind=>rows.filter(row=>row.state==='received'&&row.route===kind).length;
