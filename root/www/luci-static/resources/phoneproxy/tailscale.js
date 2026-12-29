@@ -154,8 +154,12 @@ return baseclass.extend({
 			const s=n.session||{};
 			if(s.busy&&s.needsLogin)return ['待授权','warn'];
 			if(s.busy&&s.approval)return ['待管理员批准','warn'];
-			if(s.busy)return ['连接中',''];
-			if(s.invalid)return ['出口未获批','bad'];
+			if(s.busy)return [s.syncing?'同步中':'连接中',''];
+			if(s.approval)return ['待管理员批准','warn'];
+			if(s.issue){
+				const reason={peerMissing:'未找到出口',notOffering:'未提供出口',ownAddress:'地址是本机',syncTimeout:'同步超时',policy:'策略限制'};
+				return [reason[s.issue]||'出口设置失败','warn'];
+			}
 			if(s.needsLogin)return ['需登录','warn'];
 			if(s.reachable===true&&s.saved)return ['检测通过','ok'];
 			if(s.reachable===false)return [s.saved?'上次检测失败':'尚未授权','warn'];
@@ -192,7 +196,7 @@ return baseclass.extend({
 				if(watching===n.id&&message){
 					const link=E('a',{href:message,target:'_blank',rel:'noopener noreferrer',referrerpolicy:'no-referrer','class':'pp-button pp-primary'},['打开 Tailscale 授权页',icon('arrow')]);
 					body.append(el('span','','核对登录设备名 '+n.hostname+'，完成后此处会自动更新。'),link);
-				}else body.append(el('span','',s.approval?'等待管理员批准该设备。':s.needsLogin?'点击查看授权，继续登录。':'正在建立连接并检验出口，请稍候…'));
+				}else body.append(el('span','',s.approval?'等待管理员批准该设备。':s.needsLogin?'点击查看授权，继续登录。':s.syncing?'正在等待 Tailscale 同步设备列表…':'正在建立连接并检验出口，请稍候…'));
 				box.append(body);
 			}else if(s.message&&s.reachable===false){
 				box.append(el('p','pp-muted pp-ts-warning',s.message));

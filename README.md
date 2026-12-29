@@ -1,8 +1,10 @@
-# 手机代理 · luci-app-phoneproxy 1.8.0
+# 手机代理 · luci-app-phoneproxy 1.8.1
 
 在 OpenWrt 上按 MAC 选择手机。给不同设备绑定节点或代理组，也可为某个网站设置独立出口。未选设备沿用原来的网络，手机不需要安装客户端。
 
-**1.8.0 支持 Tailscale Exit Node。** 可以给一台手机、指定应用或一组设备选择远端出口，其他设备继续走原网络。支持出口发现、交互授权、查看出口 IP、检测延迟和故障切换。安装或升级不会自动注册 Tailscale 身份，也不会替你切换已有出口。
+**1.8.1 修复 Tailscale 冷启动时误报「出口未获批」的问题。** 插件在选择指定出口前等待在线设备列表同步。已有登录和设备绑定可以直接沿用。若遇到旧提示，升级后刷新页面，点一次「检测」即可重新验证。
+
+**按设备使用 Tailscale Exit Node。** 可以给一台手机、指定应用或一组设备选择远端出口，其他设备继续走原网络。支持出口发现、交互授权、查看出口 IP、检测延迟和故障切换。安装或升级不会自动注册 Tailscale 身份，也不会替你切换已有出口。
 
 ![Tailscale 出口与路由器发现的设备](docs/luci-ts-authorized.png)
 
@@ -34,13 +36,13 @@
 
 | 管理器 | ARM64 完整版 | ARM64 已有 Mihomo |
 |---|---|---|
-| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.8.0-r1.apk` | `luci-app-phoneproxy-lite-1.8.0-r1.apk` |
-| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.8.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.8.0-r1_all.ipk` |
+| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.8.1-r1.apk` | `luci-app-phoneproxy-lite-1.8.1-r1.apk` |
+| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.8.1-r1_all.ipk` | `luci-app-phoneproxy-lite_1.8.1-r1_all.ipk` |
 
 - ZWRT 可能定制了软件包管理器。先在路由器 SSH 终端执行 `command -v apk || command -v opkg` 和 `uname -m`。显示 apk 和 aarch64 时，可选第一行的 ARM64 完整版。
 - [GitHub Actions 配置](.github/workflows/openwrt.yml)和[构建操作说明](docs/GitHub-Actions.md)均随源码提供。若只有源码，先运行工作流生成安装包。Mac 安装脚本需要离线 ZIP 内的 `dist` 目录。
-- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.7.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
-- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.8.0"`。
+- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.8.0 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
+- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.8.1"`。
 
 ## 在 Mac 上安装
 
@@ -66,6 +68,20 @@ sh ./安装手机代理.command 192.168.1.1 22
 3. 检测通过后，确认出口 IP 和耗时。点「分配设备」，勾选手机。只需该手机的受管公网流量通过 Exit Node 时，选择「独立全局代理」。希望大陆直连时选「独立规则代理」并核对分流顺序。只有勾选的设备才会加入代理名单。首次配置时，此出口也将成为默认出口。
 4. 选择异常处理方式。默认仅使用此出口，连接失败时不自动转为直连。选择已保存的其他节点作为备用时，插件会建立或复用故障切换组。主出口恢复且通过检查后，新连接优先使用它。已存在的连接不会迁移。
 5. 点击「更新设备草稿」，检查设备策略，再点「保存并启用」或「保存并应用」。在所选手机上打开一个新网站，用「网络诊断」核实设备回传，并在「连接日志」检查实际节点和下行字节。上一步的出口检测由路由器发起，不能代替手机流量验证。
+
+### 出口可见但检测失败
+
+「路由器发现的出口」反映系统客户端看到的设备。「我的出口」使用插件的独立身份。两者的可见范围可能不同。请优先按检测提示排查。
+
+| 提示 | 建议 |
+|---|---|
+| 同步中 | 等待在线设备列表加载完成。初次同步时可能需要几秒。 |
+| 未找到出口 | 先刷新并再次检测。若持续出现，核对出口地址和插件身份所在网络的设备可见范围。 |
+| 未提供出口 | 当前插件身份能看到这台设备。检查该设备是否发布出口路由、管理员是否批准、访问策略是否允许。 |
+| 待管理员批准 | 查看 Tailscale 后台对插件自身设备的审批请求。 |
+| 地址是本机、策略限制或同步超时 | 分别核对所填地址、管理策略或控制服务连通性。 |
+
+检测通过代表该出口的 HTTPS 请求有回传，代理总开关仍独立控制手机是否使用它。
 
 ### 可选配置与边界
 
@@ -250,18 +266,18 @@ sh ./安装手机代理.command 192.168.1.1 22
 已使用本地密钥签名且路由器已信任对应公钥时，直接在 LuCI 上传签名 APK，或在路由器使用以下命令。所有 APK 均须先核对来源和校验值。[本地签名说明](docs/GitHub-Actions.md)列出了密钥和验证流程。
 
 ```sh
-apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.8.0-r1.apk
-apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.8.0-r1.apk
+apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.8.1-r1.apk
+apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.8.1-r1.apk
 ```
 
 未签名的 GitHub 构建请按以下方法安装。在路由器执行 `command -v apk` 和 `command -v opkg` 确定包管理器。任选一个适用版本，在电脑上对照同一构建的 `SHA256SUMS` 校验，将该文件传到路由器 `/tmp/`。下面使用 GitHub 下载的完整版文件名。精简版请将 `arm64` 替换为 `lite`，从 Mac 离线包的 `dist/arm64/` 或 `dist/lite/` 手动取包时请使用实际文件名。在路由器 SSH 终端按包格式选择一条命令。优先使用 Mac 脚本，部分 LuCI 软件安装页面会拒绝本地未签名包。
 
 ```sh
 # APK
-apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.8.0-r1.apk
+apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.8.1-r1.apk
 
 # IPK
-opkg install /tmp/luci-app-phoneproxy-arm64_1.8.0-r1_all.ipk
+opkg install /tmp/luci-app-phoneproxy-arm64_1.8.1-r1_all.ipk
 ```
 
 手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。插件依赖 LuCI、firewall4、rpcd，以及 ubus、nft、ip、df 等系统命令。固件原有的 LuCI 和 firewall4 可能仍自行依赖 ucode，请保留这些系统组件。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**

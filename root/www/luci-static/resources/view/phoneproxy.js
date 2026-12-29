@@ -797,7 +797,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.8.0')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.8.1')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);exits.status(s);
 			repairNote.hidden=!s.lastRepair;

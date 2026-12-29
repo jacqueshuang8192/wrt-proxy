@@ -183,7 +183,12 @@ pub fn ensure_core() -> Result<PathBuf> {
 
 pub fn core_command(core: &Path, dir: &Path) -> Command {
     let mut cmd = command(core.to_str().expect("static executable path"));
-    cmd.env("SAFE_PATHS", crate::tailnet::ROOT)
+    // Mihomo 1.19.36 resolves a fixed exit only on tsnet's first Running
+    // notification. A disk netmap may announce Running with zero peers,
+    // before the live map is available. Wait for live peer discovery for
+    // both forwarding and standalone tests. Keep login state untouched.
+    cmd.env("TS_USE_CACHED_NETMAP", "false")
+        .env("SAFE_PATHS", crate::tailnet::ROOT)
         .env("GOMEMLIMIT", "40MiB")
         .env("GOGC", "60")
         .env("GOMAXPROCS", "2")
@@ -234,6 +239,18 @@ pub fn read_request() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_plugin_cores_wait_for_a_live_network_map() {
+        for subdir in ["live", "tail-check", "check", "probe"] {
+            let cmd = core_command(Path::new("mihomo"), &path(subdir));
+            let cache = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "TS_USE_CACHED_NETMAP")
+                .and_then(|(_, v)| v);
+            assert_eq!(cache, Some(std::ffi::OsStr::new("false")));
+            assert!(!cmd.get_envs().any(|(k, _)| k == "TSNET_FORCE_LOGIN"));
+        }
+    }
     #[test]
     fn atomic_and_private() {
         let dir = tempfile::tempdir().unwrap();

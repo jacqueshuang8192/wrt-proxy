@@ -7,7 +7,7 @@ let compiled;
 
 async function prepare() {
 	if (compiled) return;
-	const response = await fetch(L.resource('phoneproxy/importer.wasm') + '?v=1.8.0');
+	const response = await fetch(L.resource('phoneproxy/importer.wasm') + '?v=1.8.1');
 	if (!response.ok) throw new Error('无法加载 Rust 解析模块。');
 	compiled = await WebAssembly.compile(await response.arrayBuffer());
 }

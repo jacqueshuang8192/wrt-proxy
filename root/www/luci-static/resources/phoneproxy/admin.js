@@ -217,7 +217,7 @@ return baseclass.extend({
 			error.hidden=true;
 			section.scrollTop=0;sync();
 		}
-		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.8.0'});
+		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.8.1'});
 		root.append(drawer,curtain,section,dialog);
 		tree.append(css,root);
 		if('showPopover' in host)host.setAttribute('popover','manual');

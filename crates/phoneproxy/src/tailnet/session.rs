@@ -40,6 +40,47 @@ fn auth_link(url: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
 }
+// Only pass bounded reason codes to the UI. A status lookup can fail
+// for several reasons unrelated to approval. Never echo a core log line.
+fn classify_exit(error: &str) -> &'static str {
+    if error.contains("no node found in netmap") {
+        "peerMissing"
+    } else if error.contains("not advertising an exit node") {
+        "notOffering"
+    } else if error.contains("is a local IP address") {
+        "ownAddress"
+    } else if error.contains("deadline exceeded") || error.contains("timed out") {
+        "syncTimeout"
+    } else if error.contains("exit node cannot be changed") || error.contains("policy") {
+        "policy"
+    } else {
+        "exitSetup"
+    }
+}
+fn explain(code: &str) -> Option<&'static str> {
+    Some(match code{
+        "peerMissing"=>"插件当前的设备列表中没有这个地址。请刷新并重新检测，若持续失败，请核对出口 IP 和插件身份的可见范围。",
+        "notOffering"=>"插件能看到这台设备，但当前无法将它用作出口。请检查出口路由发布、审批和访问权限。",
+        "ownAddress"=>"所填地址属于插件自身，请选择另一台提供出口的设备。",
+        "syncTimeout"=>"等待 Tailscale 同步超时，请检查路由器网络、系统时间并重新检测。",
+        "policy"=>"当前 Tailscale 策略限制了出口选择，请检查管理策略。",
+        "exitSetup"|"invalid"=>"设置 Tailscale 出口时发生错误，请重新检测。",
+        _=>return None,
+    })
+}
+fn current_issue<'a>(event: &'a Value, report: &'a Value) -> Option<&'a str> {
+    // Keep the last completed failure visible after a temporary core exits.
+    // A newer success or new login must supersede a stale warning.
+    let event_time = event["time"].as_u64().unwrap_or_default();
+    let report_time = report["time"].as_u64().unwrap_or_default();
+    if event_time > report_time && fresh(event, TTL) {
+        return event["state"].as_str().filter(|v| explain(v).is_some());
+    }
+    if report["reachable"] == false {
+        return report["issue"].as_str().filter(|v| explain(v).is_some());
+    }
+    None
+}
 fn parse(line: &str) -> Option<(&str, &str, Option<&str>)> {
     let line = line.trim_end();
     let msg = if let Some((prefix, text)) = line.split_once(" msg=\"") {
@@ -62,8 +103,8 @@ fn parse(line: &str) -> Option<(&str, &str, Option<&str>)> {
         }
         return None;
     }
-    let state = if tail.starts_with("set exit node failed:") {
-        "invalid"
+    let state = if let Some(reason) = tail.strip_prefix("set exit node failed:") {
+        classify_exit(reason)
     } else if tail.starts_with("AuthLoop: state is NeedsMachineAuth") {
         "approval"
     } else if tail.starts_with("AuthLoop: state is Running") {
@@ -118,11 +159,18 @@ pub(super) fn status(e: &Exit, admin: bool) -> Value {
     let report = read(&file(&e.id, "report"));
     let has = has_state(e);
     let await_auth = event["state"] == "login" && fresh(&event, TTL);
+    let issue = current_issue(&event, &report);
     let mut result = json!({"ok":true,"busy":busy,"saved":has,"needsLogin":await_auth,
         "approval":event["state"]=="approval"&&fresh(&event,TTL),
-        "invalid":event["state"]=="invalid"&&fresh(&event,TTL),
+        "issue":issue, "syncing":busy&&event["state"]=="starting"&&fresh(&event,TTL),
         "time":report["time"],"reachable":report["reachable"],"ms":report["ms"],
         "message":report["message"],"ip":report["ip"]});
+    if let Some(text) = issue.and_then(explain) {
+        result["message"] = json!(text);
+        result["reachable"] = json!(false);
+        result["ip"] = Value::Null;
+        result["ms"] = Value::Null;
+    }
     if admin
         && busy
         && await_auth
@@ -263,8 +311,11 @@ fn check(e: &Exit, op: &str, key: &str) -> Result<Value> {
             return Err("操作已取消。");
         }
         let event = read(&file(&e.id, "event"));
-        if event["state"] == "invalid" && fresh(&event, TTL) {
-            return Err("无法使用指定出口，请确认远端已获批且本身份有访问权限。");
+        if let Some(issue) = event["state"]
+            .as_str()
+            .filter(|code| fresh(&event, TTL) && explain(code).is_some())
+        {
+            return Ok(json!({"reachable":false,"issue":issue,"message":explain(issue)}));
         }
         let pending =
             fresh(&event, TTL) && matches!(event["state"].as_str(), Some("login" | "approval"));
@@ -304,7 +355,10 @@ fn check(e: &Exit, op: &str, key: &str) -> Result<Value> {
         retries += 1;
         let current = read(&file(&e.id, "event"));
         let waiting = matches!(current["state"].as_str(), Some("login" | "approval"));
-        if !waiting && retries >= if login { 15 } else { 3 } {
+        // A DNS lookup may fail immediately during the first live sync.
+        // Allow the startup window, even if three quick attempts fail.
+        let syncing = current["state"] == "starting" && fresh(&current, 15);
+        if !waiting && !syncing && retries >= if login { 15 } else { 3 } {
             break;
         }
         thread::sleep(Duration::from_secs(if current["state"] == "approval" {
@@ -349,6 +403,58 @@ pub fn worker(key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distinguishes_exit_lookup_failures_without_logging_target_addresses() {
+        let id = "ts-111111111111111111111111";
+        for (reason, code) in [
+            ("no node found in netmap with IP 100.80.2.3", "peerMissing"),
+            (
+                "node 100.80.2.3 is not advertising an exit node",
+                "notOffering",
+            ),
+            (
+                "cannot use 100.80.2.3 as an exit node as it is a local IP address to this machine",
+                "ownAddress",
+            ),
+            ("context deadline exceeded", "syncTimeout"),
+            ("exit node cannot be changed: policy", "policy"),
+            ("unknown 100.80.2.3", "exitSetup"),
+        ] {
+            let line=format!("time=\"now\" level=warning msg=\"[Tailscale](PP_{id}) set exit node failed: {reason}\"");
+            let (_, state, url) = parse(&line).unwrap();
+            assert_eq!(state, code);
+            assert_eq!(url, None);
+            assert!(!explain(state).unwrap().contains("100.80.2.3"));
+        }
+    }
+    #[test]
+    fn a_new_success_clears_cached_failures_and_detached_cores_keep_specific_reasons() {
+        let now = activity::now();
+        let event = json!({"time":now-1,"state":"peerMissing"});
+        assert_eq!(current_issue(&event, &Value::Null), Some("peerMissing"));
+        assert_eq!(
+            current_issue(&event, &json!({"time":now,"reachable":true})),
+            None
+        );
+        assert_eq!(
+            current_issue(
+                &Value::Null,
+                &json!({"time":now,"reachable":false,"issue":"notOffering"})
+            ),
+            Some("notOffering")
+        );
+        assert_eq!(
+            current_issue(
+                &json!({"time":now,"state":"connected"}),
+                &json!({"time":now-3,"reachable":false,"issue":"peerMissing"})
+            ),
+            None
+        );
+        assert_eq!(
+            current_issue(&json!({"time":now,"state":"login"}), &Value::Null),
+            None
+        );
+    }
     #[test]
     fn allow_only_native_login_messages() {
         let id = "ts-111111111111111111111111";
