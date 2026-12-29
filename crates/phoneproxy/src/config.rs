@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    Tailscale,
     Subscription,
     Mihomo,
     Socks5,
@@ -215,12 +216,20 @@ impl Config {
         if self.protect && self.udp == Udp::Direct {
             return Err("启用断线保护时不能允许 UDP 直连。");
         }
-        if let Some(n) = self.node.take() {
+        if self.mode == Mode::Tailscale {
+            let id = self
+                .primary_id
+                .as_deref()
+                .ok_or("请选择一个 Tailscale 主出口。")?;
+            let n = self.node.as_ref().ok_or("缺少 Tailscale 出口。")?;
+            crate::tailnet::snapshot(id, n)?;
+        } else if let Some(n) = self.node.take() {
             self.node = Some(clean_node(self.mode, self.main_udp(), n)?);
         } else if self.enabled {
             return Err("请填写代理或选择一个 Mihomo 节点。");
         }
         crate::egress::validate(&mut self)?;
+        crate::tailnet::validate(&self)?;
         self.keep_password = false;
         Ok(self)
     }
@@ -246,8 +255,10 @@ impl Config {
             let (Some(n), Some(prev)) = (self.node.as_mut(), old.node.as_ref()) else {
                 return Err(fail);
             };
-            if matches!(self.mode, Mode::Mihomo | Mode::Subscription)
-                || self.mode != old.mode
+            if matches!(
+                self.mode,
+                Mode::Mihomo | Mode::Subscription | Mode::Tailscale
+            ) || self.mode != old.mode
                 || !n.is_object()
                 || ["server", "port", "username"]
                     .iter()
@@ -272,7 +283,10 @@ impl Config {
         }
         if let Some(n) = &self.node {
             let mut visible = json!({"name":n["name"],"type":n["type"]});
-            if matches!(self.mode, Mode::Mihomo | Mode::Subscription) {
+            if matches!(
+                self.mode,
+                Mode::Mihomo | Mode::Subscription | Mode::Tailscale
+            ) {
                 if n["udp"] == false {
                     visible["udp"] = json!(false);
                 }
@@ -323,6 +337,7 @@ impl Config {
             .unwrap_or_default()
             .compile_rules("PhoneProxy"));
         crate::egress::configure(self, &mut v);
+        crate::tailnet::configure(self, &mut v)?;
         v["log-level"] = json!("info");
         Ok(v)
     }

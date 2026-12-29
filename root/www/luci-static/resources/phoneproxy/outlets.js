@@ -46,10 +46,11 @@ return baseclass.extend({
 		let plan=copy(cfg.egress||defaults());
 		let working=false, testing=false, cancel=false, running='', adding=!current&&!cfg.subscription;
 		let lastView='', lastHealth='';
-		const primaryId=()=>primary?.id || (h.mode()==='subscription'?cfg.primaryId||catalogs.find(c=>c.currentId)?.currentId:null);
-		const primaryName=()=>primary?.name || h.nodeName() || '未设置主节点';
+		const primaryId=()=>h.mode()==='tailscale'?h.tailId():h.mode()==='subscription'?
+			primary?.id||(cfg.mode==='subscription'?cfg.primaryId||catalogs.find(c=>c.currentId)?.currentId:null):null;
+		const primaryName=()=>(h.mode()==='subscription'&&primary?.name) || h.nodeName() || '未设置主节点';
 		const activeCatalog=()=>catalogs.find(c=>c.source.id===cfg.subscription?.id)||catalogs.find(c=>c.currentId);
-		const all=()=>catalogs.flatMap(c=>c.nodes.map(n=>({...n,source:sourceName(c.source),test:c.tests?.[n.id],token:c.token})));
+		const all=()=>[...h.tailNodes(),...catalogs.flatMap(c=>c.nodes.map(n=>({...n,source:sourceName(c.source),test:c.tests?.[n.id],token:c.token})))];
 		const entries=()=>{
 			const list=all();
 			for(const old of cfg.savedNodes||[])if(!list.some(n=>n.id===old.id))list.push({...old,source:'已固定的节点快照'});
@@ -349,11 +350,12 @@ return baseclass.extend({
 			intervals,tolerances,newId,strategyName,commit:value=>{plan.groups=value;planChange();}});
 		function selectionOptions(){
 			return {groups:plan.groups.map(g=>[g.id,g.name+' · '+strategyName(g.strategy)]),
-				nodes:entries().map(n=>[n.id,nodeText(n)])};
+				tailscale:h.tailNodes().map(n=>[n.id,n.name+' · '+n.exit]),
+				nodes:entries().filter(n=>n.type!=='tailscale').map(n=>[n.id,nodeText(n)])};
 		}
 		function addChoices(s){
 			const options=selectionOptions();
-			for(const [key,label] of [['groups','代理组'],['nodes','固定节点']]){
+			for(const [key,label] of [['groups','代理组'],['tailscale','Tailscale 出口'],['nodes','固定节点']]){
 				if(!options[key].length)continue;
 				const group=E('optgroup',{label});
 				for(const [id,text] of options[key])group.append(new Option(text,id));
@@ -431,7 +433,7 @@ return baseclass.extend({
 			memberSelect.replaceChildren(new Option(candidates.length?'选择节点':'没有其他可选节点',''),...candidates);
 			memberSelect.disabled=!candidates.length||plan.members.length>=15;
 			memberAdd.disabled=true;memberSelect.onchange=()=>{memberAdd.disabled=!memberSelect.value;};
-			memberNote.textContent=!catalogs.length?'请先在节点与订阅页拉取并保存节点。':
+			memberNote.textContent=!all().length?'请先在节点与订阅页保存节点或添加 Tailscale 出口。':
 				plan.members.length?'列表中的节点会定时通过 Cloudflare 检查可用性，全部失败时不会自动直连。':'请至少添加一个其他节点。';
 			individual.replaceChildren();
 			if(!devices.length)individual.append(el('p','pp-no-rules','请先在设备管理中勾选设备。'));
@@ -494,6 +496,32 @@ return baseclass.extend({
 			return strategyName(plan.strategy);
 		}
 		return {sub,section,url,reset,validate,predicted,selectionOptions,addChoices,targetName,groups:groupPage.section,primary:()=>primary,wait:()=>working||testing,
+			references:id=>protectedIds().includes(id),
+			refresh(){refreshPlan(true);},
+			tailPrimary(id){
+				const old=primaryId();
+				if(!plan.members.includes(id))return;
+				plan.members=plan.members.map(k=>k===id?old:k).filter(k=>k&&k!==id);
+				if(!plan.members.length)plan.strategy='single';
+			},
+			standbys:id=>all().filter(n=>n.id!==id).map(n=>[n.id,nodeText(n)]),
+			distribute(devices,n,backup){
+				let target=n.id;
+				if(backup){
+					const existing=plan.groups.find(g=>g.strategy==='fallback'&&!g.dynamic&&g.members.length===2&&g.members[0]===n.id&&g.members[1]===backup);
+					if(existing)target=existing.id;
+					else{
+						if(plan.groups.length>=16)throw new Error('代理组已达到 16 个，请先移除闲置的分组。');
+						target='group-'+newId();
+						const base=Array.from(n.name).slice(0,25).join('')+' · 主备';
+						let name=base,num=1;
+						while(plan.groups.some(g=>g.name.toLowerCase()===name.toLowerCase()))name=base+' '+(++num);
+						plan.groups.push({id:target,name,strategy:'fallback',members:[n.id,backup],interval:120,tolerance:80});
+					}
+				}
+				for(const mac of devices)plan.assignments[mac]=target;
+				refreshPlan(true);
+			},
 			catalogs(items){
 				const id=current?.source.id;
 				catalogs=items;current=items.find(s=>s.source.id===id)||items[0];

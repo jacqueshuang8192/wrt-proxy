@@ -356,6 +356,10 @@ pub fn observe_decisions(stdout: impl Read, book: Journal) {
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
+        if line.contains("[Tailscale](") {
+            crate::tailnet::observe(line);
+            continue;
+        }
         if !line.contains("[TCP] ") {
             continue;
         }
@@ -578,6 +582,17 @@ pub fn probe(c: &Config, raw: &str) -> crate::config::Result<Value> {
     let _lock = sys::lock("probe.lock", false)?;
     let request: Value = serde_json::from_str(raw).map_err(|_| "检测参数错误。")?;
     let candidate = request["token"].as_str().is_some_and(|s| !s.is_empty());
+    if !candidate && c.mode == crate::config::Mode::Tailscale {
+        let id = c.primary_id.as_ref().ok_or("请选择 Tailscale 出口。")?;
+        let entry = crate::tailnet::active(c)
+            .into_iter()
+            .find(|e| &e.id == id)
+            .ok_or("请检查 Tailscale 出口。")?;
+        if !c.enabled || sys::text("state") != "running" {
+            return Err("请到 Tailscale 页面检测未启用的出口。");
+        }
+        return Ok(measure(c, entry.port(), CONTROL));
+    }
     if !candidate
         && c.enabled
         && !c.routing.as_ref().is_some_and(|p| p.active())
@@ -636,6 +651,9 @@ fn measure(c: &Config, port: u16, controller: &str) -> Value {
         Err(reason) => {
             report["reason"] = json!(reason);
             report["outcome"] = json!("failed");
+            if c.mode == crate::config::Mode::Tailscale {
+                return report;
+            }
             if let Some((200,r))=control(controller,"/proxies/PhoneProxy/delay?timeout=4500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",6){
                 if let Some(delay)=r["delay"].as_u64(){report["outcome"]=json!("received");report["ms"]=json!(delay);report["reason"]=json!("备用 HTTPS 测试成功，未获取出口 IP");}
             }

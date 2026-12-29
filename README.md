@@ -1,8 +1,12 @@
-# 手机代理 · luci-app-phoneproxy 1.7.0
+# 手机代理 · luci-app-phoneproxy 1.8.0
 
 在 OpenWrt 上按 MAC 选择手机。给不同设备绑定节点或代理组，也可为某个网站设置独立出口。未选设备沿用原来的网络，手机不需要安装客户端。
 
-**1.7.0** 可以给每台设备分别设置分流、UDP、DNS 和出口，按应用域名选择代理组，检查真实回传。订阅支持更新预览、定时更新、收藏和去重。动态组可以按最近的测试结果选取成员。升级保留原配置与回收站，已选设备默认沿用公共规则，定时更新默认关闭。
+**1.8.0 支持 Tailscale Exit Node。** 可以给一台手机、指定应用或一组设备选择远端出口，其他设备继续走原网络。支持出口发现、交互授权、查看出口 IP、检测延迟和故障切换。安装或升级不会自动注册 Tailscale 身份，也不会替你切换已有出口。
+
+![Tailscale 出口与路由器发现的设备](docs/luci-ts-authorized.png)
+
+[首次添加](docs/luci-ts-empty.png) · [选择手机与备用节点](docs/luci-ts-assign-first.png) · [手机端 Tailscale](docs/luci-phone-tailscale.png)
 
 ![设备独立策略，来自隔离测试路由器](docs/luci-profiles.png)
 
@@ -30,13 +34,13 @@
 
 | 管理器 | ARM64 完整版 | ARM64 已有 Mihomo |
 |---|---|---|
-| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.7.0-r1.apk` | `luci-app-phoneproxy-lite-1.7.0-r1.apk` |
-| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.7.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.7.0-r1_all.ipk` |
+| apk，通常为 OpenWrt 25.12 | `luci-app-phoneproxy-arm64-1.8.0-r1.apk` | `luci-app-phoneproxy-lite-1.8.0-r1.apk` |
+| opkg，通常为 OpenWrt 24.10 | `luci-app-phoneproxy-arm64_1.8.0-r1_all.ipk` | `luci-app-phoneproxy-lite_1.8.0-r1_all.ipk` |
 
 - ZWRT 可能定制了软件包管理器。先在路由器 SSH 终端执行 `command -v apk || command -v opkg` 和 `uname -m`。显示 apk 和 aarch64 时，可选第一行的 ARM64 完整版。
 - [GitHub Actions 配置](.github/workflows/openwrt.yml)和[构建操作说明](docs/GitHub-Actions.md)均随源码提供。若只有源码，先运行工作流生成安装包。Mac 安装脚本需要离线 ZIP 内的 `dist` 目录。
-- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.6.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
-- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.7.0"`。
+- ARM64 完整版和 ARM64 精简版都包含 Rust 后端及 WebAssembly 模块，只有完整版包含 Mihomo。原有 1.1.x 至 1.7.x 的 JSON 配置可直接沿用，升级后请强制刷新浏览器。为确保安装包对应原机，请以 `uname -m` 返回的 `aarch64` 或 `arm64` 为准。
+- 安装后执行 `/usr/libexec/rpcd/phoneproxy --version` 可核对后端版本。`ubus call phoneproxy status` 会显示 `"backend": "rust"` 和 `"version": "1.8.0"`。
 
 ## 在 Mac 上安装
 
@@ -53,7 +57,25 @@
 sh ./安装手机代理.command 192.168.1.1 22
 ```
 
-## 第一次使用
+## 使用 Tailscale 出口
+
+手机无需安装 Tailscale。远端的 Exit Node 需要已经发布并获批，登录插件的身份要有权限使用它。仅加入同一个网络或发布私有子网不足以转发公网流量。参见 [Tailscale 出口节点](https://tailscale.com/docs/features/exit-nodes) 和 [Mihomo Tailscale 出站](https://wiki.metacubex.one/config/proxies/tailscale/)。
+
+1. 打开「服务 → 手机代理 → Tailscale」。如果系统客户端已登录，在「路由器发现的出口」中找到在线出口，点「添加」并填写备注。也可手动添加对方的 Tailscale IPv4、IPv6 或使用自动选择。固定地区或公网 IP 建议用指定地址。
+2. 点「授权并检测 → 开始授权」，再点「打开 Tailscale 授权页」。核对页面上的设备名，使用有权访问该出口的账号授权。若网络启用设备审批，请等待管理员批准。链接只在管理员主动发起的授权会话内显示，超时可重试。无需把账号、密码或授权密钥发给他人。
+3. 检测通过后，确认出口 IP 和耗时。点「分配设备」，勾选手机。只需该手机的受管公网流量通过 Exit Node 时，选择「独立全局代理」。希望大陆直连时选「独立规则代理」并核对分流顺序。只有勾选的设备才会加入代理名单。首次配置时，此出口也将成为默认出口。
+4. 选择异常处理方式。默认仅使用此出口，连接失败时不自动转为直连。选择已保存的其他节点作为备用时，插件会建立或复用故障切换组。主出口恢复且通过检查后，新连接优先使用它。已存在的连接不会迁移。
+5. 点击「更新设备草稿」，检查设备策略，再点「保存并启用」或「保存并应用」。在所选手机上打开一个新网站，用「网络诊断」核实设备回传，并在「连接日志」检查实际节点和下行字节。上一步的出口检测由路由器发起，不能代替手机流量验证。
+
+### 可选配置与边界
+
+- 在「节点与订阅 → Tailscale」可选择主出口。设备、分流规则、应用和手动代理组的节点选择器也支持 Tailscale。一个出口被多处引用时共用一个登录身份。动态组只筛选订阅库里的节点。
+- 路由器上的系统 Tailscale 客户端只用于读取出口候选。插件通过 Mihomo 的 tsnet 独立登录。两者看到的机器和使用权限可能不同。未安装系统客户端时仍可手动添加。自动选择依赖所在网络的推荐出口，无法确保固定地区。
+- 默认仅代理受管的公网 TCP。全局代理仍保留局域网、管理地址、普通 DNS 和 UDP 的各自设置。需要 UDP 时请给该手机单独启用「转发 UDP」，并确认系统具有 TProxy 模块且备用出口同样支持 UDP。代理 DNS 共用 Mihomo 解析器，不能保证每个设备的 DNS 使用其独立出口。服务退出期间需要阻止直连时，在「网络设置」开启断线保护。
+- 完整包内置支持该协议的 Mihomo。精简包需自行提供兼容内核。最多保存 4 个独立出口。授权和检测会使用本机回环端口 18341–18344，经指定出口访问固定 Cloudflare HTTPS 地址。结果存放于内存盘，首次建立连接可能需要等待。
+- 添加和删除出口立即保存。设备绑定和分流规则需点击底部的保存按钮才生效。删除前请先解除主节点、设备、代理组和规则引用。删除只清除插件本机身份，撤销远端设备授权需要到 Tailscale 管理后台操作。
+
+## 第一次使用其他代理
 
 1. **确认路由器是手机的上网网关。** 如果中兴仅作桥接 AP，实际网关在另一台设备上，应在网关处部署。网关需能看到手机本身的源 MAC。
 2. 在「设备管理」勾选手机。可按名称、IP、MAC 搜索，或筛选「仅 Wi-Fi」和「已选」。手机未出现时可手动添加当前 Wi-Fi 详情页显示的 MAC 地址。
@@ -190,6 +212,7 @@ sh ./安装手机代理.command 192.168.1.1 22
 
 | 选项 | 填写方式 |
 |---|---|
+| Tailscale | 在独立页面添加 Exit Node 并授权，再选为主节点、设备出口、网站目标或组成员。 |
 | Mihomo | 粘贴 Mihomo 或 Clash 的 YAML、JSON，也可以选文件。点「解析节点」并选择一项。也可以拖放文件，或按 Ctrl / ⌘ + Enter 解析。有 8 个以上节点时会出现搜索框。若已有节点，先点「更换节点」。支持单节点、节点数组、`proxies` 列表和内联 `proxy-providers.payload`。 |
 | SOCKS5 | 填写域名或 IP、端口、可选的账号密码，或从 `socks5://` 链接填入。需要节点也支持 UDP 才能转发 UDP。 |
 | HTTP | 使用支持 CONNECT 的 HTTP 代理，可从 `http://` 和 `https://` 代理地址填入。HTTPS 代理使用 TLS 连接代理服务器。普通 HTTP 代理不转发 UDP。 |
@@ -227,18 +250,18 @@ sh ./安装手机代理.command 192.168.1.1 22
 已使用本地密钥签名且路由器已信任对应公钥时，直接在 LuCI 上传签名 APK，或在路由器使用以下命令。所有 APK 均须先核对来源和校验值。[本地签名说明](docs/GitHub-Actions.md)列出了密钥和验证流程。
 
 ```sh
-apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.7.0-r1.apk
-apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.7.0-r1.apk
+apk verify /tmp/luci-app-phoneproxy-arm64-signed-1.8.0-r1.apk
+apk --no-network --repositories-file /dev/null add /tmp/luci-app-phoneproxy-arm64-signed-1.8.0-r1.apk
 ```
 
 未签名的 GitHub 构建请按以下方法安装。在路由器执行 `command -v apk` 和 `command -v opkg` 确定包管理器。任选一个适用版本，在电脑上对照同一构建的 `SHA256SUMS` 校验，将该文件传到路由器 `/tmp/`。下面使用 GitHub 下载的完整版文件名。精简版请将 `arm64` 替换为 `lite`，从 Mac 离线包的 `dist/arm64/` 或 `dist/lite/` 手动取包时请使用实际文件名。在路由器 SSH 终端按包格式选择一条命令。优先使用 Mac 脚本，部分 LuCI 软件安装页面会拒绝本地未签名包。
 
 ```sh
 # APK
-apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.7.0-r1.apk
+apk --no-network --repositories-file /dev/null add --allow-untrusted /tmp/luci-app-phoneproxy-arm64-1.8.0-r1.apk
 
 # IPK
-opkg install /tmp/luci-app-phoneproxy-arm64_1.7.0-r1_all.ipk
+opkg install /tmp/luci-app-phoneproxy-arm64_1.8.0-r1_all.ipk
 ```
 
 手动安装成功后删除上传到 `/tmp` 的安装文件，以释放临时盘空间。插件依赖 LuCI、firewall4、rpcd，以及 ubus、nft、ip、df 等系统命令。固件原有的 LuCI 和 firewall4 可能仍自行依赖 ucode，请保留这些系统组件。若提示缺少依赖，请从当前 ZWRT 对应的软件源补齐。**不要将其他平台或其他内核版本的 kmod 强装到这台中兴上。**
@@ -284,6 +307,8 @@ opkg remove luci-app-phoneproxy
 ```
 
 设置与运行快照位于 `/etc/phoneproxy/config.json`，完整订阅库位于 `/etc/phoneproxy/subscriptions/`。文件权限为 0600，包含可读的节点凭据与订阅链接。请使用可信局域网和 HTTPS 管理页面，并妥善保管路由器备份。卸载会保留配置，重装可能恢复原先的启用状态。需要彻底删除凭据时，卸载后还应清理这些私有文件及相关备份。
+
+Tailscale 身份位于 `/etc/phoneproxy/tailscale/`，与系统 Tailscale 状态隔离。该目录包含私密状态，卸载插件后仍会保留，请妥善保护。不要公开上传目录、登录链接或备份文件。
 
 ## 开发与验证
 

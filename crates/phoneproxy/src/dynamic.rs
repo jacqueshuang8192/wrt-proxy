@@ -286,6 +286,7 @@ fn apply(old: &Config, mut next: Config) -> Result<()> {
 }
 pub fn sync() -> Result<Value> {
     let _feeds = sys::lock("subscribe.lock", false)?;
+    let _idle = crate::tailnet::available()?;
     let _lock = sys::lock("config.lock", false)?;
     let old = sys::load()?;
     let mut next = old.clone();
@@ -319,6 +320,7 @@ pub fn maintenance() -> Result<()> {
     if sys::text("state") != "running" {
         return Ok(());
     }
+    crate::tailnet::expire();
     let _ = subscription::tick();
     if sys::text(DIRTY)
         .parse::<u64>()

@@ -147,6 +147,10 @@ return baseclass.extend({
 		}
 		reset(initial);
 		return {section,choose,sync,network,value,dirty:()=>JSON.stringify(value())!==baseline,
+			override(key,kind){
+				const p=profile(values[key]);p.routing=copy(p.routing||h.shared());p.routing.mode=kind;
+				values[key]=p;if(key===mac)mode.value=kind;signature='';
+			},
 			alias:key=>values[key]?.alias||'',hasUdp:key=>!!values[key]?.udp,get:key=>values[key]?.routing||null,
 			set(key,policy){values[key]={...profile(values[key]),routing:policy};if(key===mac)mode.value=policy.mode;signature='';},
 			bind(before,after){if(values[before]){values[after]=values[before];delete values[before];}if(mac===before)mac=after;},

@@ -15,6 +15,7 @@ mod relay;
 mod rules;
 mod subscription;
 mod system;
+mod tailnet;
 mod traffic;
 
 use config::Config;
@@ -36,6 +37,7 @@ fn parse_save(raw: &str, old: &Config) -> config::Result<Config> {
     let next = serde_json::from_str::<Config>(&req.config)
         .map_err(|_| ERR)?
         .next(old)?;
+    tailnet::require_authorized(&next, old)?;
     dynamic::check_drafts(&next, old)?;
     Ok(next)
 }
@@ -50,6 +52,11 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
             json!({"ok":true,"config":old.public(),"status":engine::status(),"applied":"unchanged"}),
         );
     }
+    let _idle = if next.enabled {
+        Some(tailnet::available()?)
+    } else {
+        None
+    };
     if next.enabled {
         if let Err(msg) = engine::preflight(next) {
             if !old.enabled {
@@ -78,6 +85,8 @@ fn save(old: &Config, next: &Config) -> Result<Value, String> {
 
 fn rpc(method: &str) -> Result<Value, String> {
     match method {
+        "tailscale" => Ok(tailnet::inspect(&system::read_request()?)?),
+        "tailop" => Ok(tailnet::change(&system::read_request()?)?),
         "candidates" => Ok(dynamic::preview(&system::read_request()?)?),
         "sync" => Ok(dynamic::sync()?),
         "diagnose" => Ok(diagnosis::run(&system::read_request()?)?),
@@ -93,7 +102,7 @@ fn rpc(method: &str) -> Result<Value, String> {
         "devices" => Ok(devices::list()),
         "status" => Ok(engine::status()),
         "get" => Ok(
-            json!({"config":system::load()?.public(),"status":engine::status(),"geo":policy::catalog(),"feeds":subscription::summaries().unwrap_or_else(|_|json!([]))}),
+            json!({"config":system::load()?.public(),"status":engine::status(),"geo":policy::catalog(),"tailscale":tailnet::entries().unwrap_or_else(|_|json!([])),"feeds":subscription::summaries().unwrap_or_else(|_|json!([]))}),
         ),
         "save" | "disable" => {
             let _lock = system::lock("config.lock", false)?;
@@ -114,6 +123,7 @@ fn rpc(method: &str) -> Result<Value, String> {
 
 fn schema() -> Value {
     json!({
+        "tailscale":{"discover":false},"tailop":{"op":"","id":"","name":"","exit":""},
         "diagnose":{"mac":"","active":false},
         "candidates":{"strategy":"","filter":""},
         "sync":{},"traffic":{},"activity":{},"clear":{},
@@ -169,6 +179,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        "tail-worker" => {
+            return if tailnet::worker(&args.next().unwrap_or_default()).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         "maintenance" => {
             return if dynamic::maintenance().is_ok() {
                 ExitCode::SUCCESS
@@ -202,13 +219,13 @@ mod tests {
         let acl = &acl["luci-app-phoneproxy"];
         assert_eq!(
             acl["read"],
-            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match","traffic","candidates"]}})
+            json!({"ubus":{"phoneproxy":["get","devices","status","activity","nodes","match","traffic","candidates","tailscale"]}})
         );
         assert_eq!(
             acl["write"],
-            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark","sync","diagnose"]}})
+            json!({"ubus":{"phoneproxy":["save","disable","subscribe","probe","clear","manage","benchmark","sync","diagnose","tailop"]}})
         );
-        assert_eq!(schema().as_object().unwrap().len(), 17);
+        assert_eq!(schema().as_object().unwrap().len(), 19);
         assert_eq!(schema()["subscribe"]["allowHttp"], false);
     }
     #[test]

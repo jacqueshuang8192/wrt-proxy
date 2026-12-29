@@ -16,6 +16,7 @@ const LOCAL: &str = r#"
 
 pub fn ports(c: &Config) -> Vec<u16> {
     let mut p = vec![SOCKS];
+    p.extend(crate::tailnet::active(c).iter().map(|e| e.port()));
     for i in 0..c.macs.len() {
         if crate::egress::overrides(c, i) {
             p.push(crate::egress::socks(c, i));

@@ -15,6 +15,7 @@ return baseclass.extend({
 			['devices','devices','设备管理','按 Wi-Fi 地址选择设备。未选中的设备保持原有网络。'],
 			['profiles','phone','设备策略','为每台设备单独设置分流、出口、DNS 和 UDP。'],
 			['nodes','node','节点与订阅','拉取订阅、导入配置或手动填写代理。'],
+			['tailscale','mesh','Tailscale','通过 Exit Node 为所选设备转发公网流量。'],
 			['outlets','switchNode','出口策略','设置默认模式，也可以为每台设备单独选择节点或代理组。'],
 			['groups','panels','代理组','创建可复用的代理组，在设备或网站规则中选择。'],
 			['routing','route','分流规则','为已选设备设置代理模式、匹配条件和出口。'],
@@ -149,7 +150,7 @@ return baseclass.extend({
 				if(dialog.open)dialog.close();else command();
 			}else if(e.key==='Escape'&&root.classList.contains('menu-open'))showMenu(false);
 		}
-		const modes={mihomo:'Mihomo',socks5:'SOCKS5',http:'HTTP',subscription:'订阅'};
+		const modes={tailscale:'Tailscale',mihomo:'Mihomo',socks5:'SOCKS5',http:'HTTP',subscription:'订阅'};
 		function sync(){
 			const cfg=h.saved();
 			const live=h.status();
@@ -196,6 +197,8 @@ return baseclass.extend({
 			h.traffic.section.hidden=key!=='traffic';
 			if(key==='traffic')h.traffic.refresh();
 			h.exits.groups.hidden=key!=='groups';
+			h.tail.section.hidden=key!=='tailscale';
+			if(key==='tailscale')h.tail.show();else h.tail.leave();
 			left.hidden=key!=='devices';
 			stack.hidden=!['network','nodes'].includes(key);
 			h.profiles.section.hidden=key!=='profiles';
@@ -214,7 +217,7 @@ return baseclass.extend({
 			error.hidden=true;
 			section.scrollTop=0;sync();
 		}
-		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.7.0'});
+		const css=E('link',{rel:'stylesheet',href:L.resource('phoneproxy/style.css')+'?v=1.8.0'});
 		root.append(drawer,curtain,section,dialog);
 		tree.append(css,root);
 		if('showPopover' in host)host.setAttribute('popover','manual');

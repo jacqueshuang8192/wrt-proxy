@@ -88,6 +88,7 @@ pub fn protect() -> Result<()> {
 
 fn prepare(c: &Config, dir: &Path) -> Result<std::path::PathBuf> {
     sys::private_dir(dir)?;
+    crate::tailnet::prepare(c)?;
     c.features().link_data(dir)?;
     write(
         &dir.join("config.yaml"),
@@ -523,6 +524,7 @@ pub fn same_topology(old: &Config, next: &Config) -> bool {
         && old.udp == next.udp
         && old.dns == next.dns
         && old.protect == next.protect
+        && crate::tailnet::active(old) == crate::tailnet::active(next)
         && rules::ports(old) == rules::ports(next)
         && rules::traffic(old, false) == rules::traffic(next, false)
 }

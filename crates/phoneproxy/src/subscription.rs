@@ -454,7 +454,7 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn random_id() -> Result<String> {
+pub(crate) fn random_id() -> Result<String> {
     let mut b = [0u8; 12];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut b))
@@ -752,6 +752,17 @@ pub fn resolve(next: &mut Config, old: &Config) -> Result<()> {
     // A request can reference a preview by opaque token and index. Neither a
     // submitted URL nor a browser-supplied node may substitute its contents.
     next.subscription = None;
+    if next.mode == Mode::Tailscale {
+        let id = next
+            .primary_id
+            .take()
+            .or_else(|| old.primary_id.clone())
+            .ok_or("请先添加 Tailscale 出口。")?;
+        next.node = Some(crate::tailnet::lookup(&id)?);
+        next.primary_id = Some(id);
+        next.selection = None;
+        return Ok(());
+    }
     next.primary_id = None;
     if next.mode != Mode::Subscription {
         return Ok(());

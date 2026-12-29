@@ -10,6 +10,7 @@
 'require phoneproxy.traffic as flow';
 'require phoneproxy.profiles as deviceProfiles';
 'require phoneproxy.diagnose as diagnostics';
+'require phoneproxy.tailscale as tailnet';
 
 const call = (method, params = []) => rpc.declare({ object: 'phoneproxy', method, params });
 const getSettings = call('get');
@@ -50,6 +51,7 @@ function select(id, options, value) {
 // The icons and connection graphic are local SVG. Labels and values stay in
 // the DOM, even on machines without external fonts or Internet access.
 const symbols = {
+	mesh:'M8 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM22 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM15 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM8 6h8M6.5 8.7l4 6.7m7-6.7-4 6.7',
 	star:'m12 2 3.1 6.4 7 .9-5.1 5 1.2 7-6.2-3.4-6.2 3.4 1.2-7-5.1-5 7-.9z',
 	copy:'M8 8h13v13H8zM16 4V3H3v13h1',
 	apps:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
@@ -210,7 +212,7 @@ function makeToggle(label, value, compact = false) {
 	])};
 }
 
-const modeLabel = { subscription:'订阅', mihomo: 'Mihomo', socks5: 'SOCKS5', http: 'HTTP' };
+const modeLabel = { tailscale:'Tailscale', subscription:'订阅', mihomo: 'Mihomo', socks5: 'SOCKS5', http: 'HTTP' };
 
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
@@ -232,7 +234,7 @@ return view.extend({
 		let saved = first.config, status = first.status, busy = false, feedEvent = first.status.feedEvent;
 		let selected = new Set(saved.macs);
 		let mode = saved.mode, nodes = [], savedNode = null;
-		let shell, policy, profiles, matcher;
+		let shell, policy, profiles, matcher, tail;
 		const listSelected=()=>[...selected].map(mac=>inventory.devices?.find(d=>d.mac===mac)||{mac});
 		const named=d=>({...d,name:profiles?.alias(d.mac)||d.name});
 		const devices=()=>listSelected().map(named);
@@ -483,17 +485,40 @@ return view.extend({
 		const tabs = el('div', 'pp-tabs');
 		tabs.setAttribute('role', 'group');
 		tabs.setAttribute('aria-label', '代理类型');
-		for (const [key, label] of [['subscription','订阅'], ['mihomo','Mihomo'], ['socks5','SOCKS5'], ['http','HTTP']]) {
+		for (const [key, label] of [['subscription','订阅'], ['mihomo','Mihomo'], ['socks5','SOCKS5'], ['http','HTTP'], ['tailscale','Tailscale']]) {
 			const tab = button(label, 'pp-tab', () => changeMode(key));
 			tab.dataset.mode = key;
 			tabs.append(tab);
 		}
 		function subMode(){return mode==='subscription';}
+		const tailNodes=()=>tail?.nodes()||first.tailscale||[];
+		const tailSelect=select('ts-primary',[],'');
+		const tailPanel=el('div','pp-ts-primary',[
+			field('主出口',tailSelect,'用作默认出口。单台设备可以在「设备策略」里单独选择。'),
+			button([icon('mesh'),'管理 Tailscale 出口',icon('chevron')],'pp-secondary',()=>shell.visit('tailscale'))]);
+		styleControl(tailSelect,'mesh');
+		function syncTailOptions(id=tailSelect.value){
+			const rows=tailNodes();
+			tailSelect.replaceChildren(new Option(rows.length?'选择出口':'请先添加并授权出口',''),
+				...rows.map(n=>new Option(n.name+' · '+n.exit,n.id)));
+			tailSelect.value=rows.some(n=>n.id===id)?id:'';
+		}
+		let previousTail='';
+		tailSelect.onchange=()=>{
+			const id=tailSelect.value;tailSelect.value=previousTail;
+			exits.tailPrimary(id);previousTail=tailSelect.value=id;updateTransport();
+		};
+		function useTailPrimary(n,stay=false){
+			exits.tailPrimary(n.id);
+			previousTail=tailSelect.value=n.id;changeMode('tailscale');
+			if(!stay){shell.visit('nodes');notice('已选择 Tailscale 主出口，保存后生效。');}
+		}
 		const exits=outlets.create({
+			tailId:()=>tailSelect.value,tailNodes,
 			root,el,icon,button,describe,field,input,select,styleControl,makeToggle,notice,readonly,
 			routing:key=>policy?.value(key)||saved.routing,policies:()=>policy?.all()||[saved.routing],
 			network:key=>profiles.network(key),syncGroups:()=>syncGroups(),mode:()=>mode,visit:key=>shell.visit(key),busy:()=>busy,changed:updateTransport,busyChanged:()=>showStatus(status),
-			nodeName:()=>mode==='mihomo'?nodes[Number(pick.value)]?.name||savedNode?.name:
+			nodeName:()=>mode==='tailscale'?tailNodes().find(n=>n.id===tailSelect.value)?.name:mode==='mihomo'?nodes[Number(pick.value)]?.name||savedNode?.name:
 				subMode()?(saved.mode==='subscription'?saved.node?.name:null):server.value,
 			selected:devices,
 			udp:()=>udp.value
@@ -645,7 +670,7 @@ return view.extend({
 		const paste = disclosure(el('span','pp-row',[icon('link'),'从代理链接填入']),'pp-paste',[el('div','pp-row',[url,readURL])]);
 		manual.append(paste,el('div','pp-pair pp-host',[field('服务器',server),field('端口',port)]),
 			el('div','pp-pair',[field('用户名',user),field('密码',password)]),clear.label,tls.label,credentialNote);
-		right.append(el('div','pp-heading',[el('h3','','代理设置')]),tabs,subPanel,imported,manual);
+		right.append(el('div','pp-heading',[el('h3','','代理设置')]),tabs,subPanel,imported,manual,tailPanel);
 
 		const iface = select('iface',[],'');
 		const defaultDevice = () => saved.revision ? saved.device : (inventory.lan || 'br-lan');
@@ -675,8 +700,15 @@ return view.extend({
 			choices:exits.selectionOptions,addChoices:exits.addChoices,protected:()=>protect.box.checked,saved:()=>saved.macs,
 			shared:()=>policy?.value()||saved.routing,changed:()=>{updateTransport();renderDevices();}},saved.profiles);
 		const diagnose=diagnostics.create({...common,list:()=>inventory.devices||[],saved:()=>saved});
+		tail=tailnet.create({...common,exits,devices,profiles,
+			online:()=> (inventory.devices||[]).filter(d=>d.wifi||d.reachable).map(named),
+			include(macs){for(const addr of macs)selected.add(addr);renderDevices();},
+			isPrimary:id=>mode==='tailscale'&&tailSelect.value===id,
+			usePrimary:useTailPrimary,needsDefault:()=>!saved.node&&mode==='mihomo'&&!raw.value.trim(),
+			syncNodes(){syncTailOptions();exits.refresh();updateDraft();},
+			busy:()=>busy||exits.wait(),busyChanged:()=>showStatus(status),changed:updateTransport},first.tailscale);
 		policy=routing.create({...common,exits,profiles,devices,changed:updateTransport,scopeChanged:key=>matcher?.focus(key)},first.geo,saved.routing);
-		settings.append(profiles.section,policy.section,policy.apps,exits.section,exits.groups,diagnose.section);
+		settings.append(tail.section,profiles.section,policy.section,policy.apps,exits.section,exits.groups,diagnose.section);
 		matcher=outlets.matcher({...common,policy:policy.value,network:profiles.network,
 			selected:devices,predicted:exits.predicted,targetName:exits.targetName});
 		policy.section.append(matcher.box);
@@ -690,13 +722,13 @@ return view.extend({
 		]);
 		const footer=el('div','pp-footer',[error,actions]);
 		function isDirty() {
-			const manualChanged = mode !== 'mihomo' && !subMode() && (
+			const manualChanged = mode !== 'mihomo' && mode!=='tailscale' && !subMode() && (
 				server.value !== (saved.node?.server || '') ||
 				port.value !== String(saved.node?.port ?? '') ||
 				user.value !== (saved.node?.username || '') ||
 				tls.box.checked !== !!saved.node?.tls || password.value !== '' ||
 				(!clear.label.hidden && clear.box.checked) || !!url.value);
-			return profiles.dirty() || policy.dirty() || exits.dirty() || !sameMACs() || mode !== saved.mode || !!mac.value ||
+			return (mode==='tailscale'&&tailSelect.value!==(saved.primaryId||''))||profiles.dirty() || policy.dirty() || exits.dirty() || !sameMACs() || mode !== saved.mode || !!mac.value ||
 				(mode === 'mihomo' && !!raw.value) || (subMode() && exits.feedDirty()) || manualChanged ||
 				udp.value !== saved.udp || dns.value !== saved.dns || iface.value !== defaultDevice() ||
 				protect.box.checked !== !!saved.protect;
@@ -707,7 +739,7 @@ return view.extend({
 			shell?.sync(dirty);
 			pending.hidden = reset.hidden = !dirty;
 			reset.disabled = busy || readonly;
-			const selectedMode = subMode() ? selectedSubscription()?.name || saved.subscription && saved.node?.name || '订阅' : mode === 'mihomo' && nodes.length && pick.value && nodes[Number(pick.value)]
+			const selectedMode = mode==='tailscale'?tailNodes().find(n=>n.id===tailSelect.value)?.name||'Tailscale':subMode() ? selectedSubscription()?.name || saved.subscription && saved.node?.name || '订阅' : mode === 'mihomo' && nodes.length && pick.value && nodes[Number(pick.value)]
 				? nodes[Number(pick.value)].name : modeLabel[mode];
 			brief.textContent = selected.size ? '已选 ' + selected.size + ' 台 · ' + (devices().some(d=>profiles.get(d.mac))?'按设备分流':policy.value().mode==='rule'?'规则代理':'全局代理')+' · '+selectedMode : '请选择需要代理的设备';
 			stack.classList.toggle('pp-saved-node',!!savedNode && editor.hidden && mode === 'mihomo');
@@ -747,7 +779,8 @@ return view.extend({
 			}
 			mode = key;
 			for (const b of tabs.children) b.setAttribute('aria-pressed',String(b.dataset.mode === key));
-			manual.hidden = key === 'mihomo' || subMode();
+			manual.hidden = key === 'mihomo' || subMode() || key==='tailscale';
+			tailPanel.hidden=key!=='tailscale';
 			imported.hidden = key !== 'mihomo';
 			subPanel.hidden=!subMode();
 			stack.classList.toggle('is-subscription',subMode());exits.onMode();
@@ -764,7 +797,7 @@ return view.extend({
 			state.textContent = active ? '运行中' : s.state === 'starting' ? '正在启动' :
 				s.state === 'stopped' ? '已停用' : '代理异常';
 			state.dataset.state = active ? 'ok' : s.error ? 'warn' : 'off';
-			coreState.textContent = 'v'+(s.version||'1.7.0')+' · '+(s.core?'Mihomo':'缺少内核');
+			coreState.textContent = 'v'+(s.version||'1.8.0')+' · '+(s.core?'Mihomo':'缺少内核');
 			coreState.title = 'Rust 后端 '+ (s.version||'');
 			tracker.update(saved,s,inventory);exits.status(s);
 			repairNote.hidden=!s.lastRepair;
@@ -775,12 +808,12 @@ return view.extend({
 			stop.hidden = !saved.enabled && !active && !s.protected;
 			stop.disabled = busy || readonly || exits.wait();
 			draft.hidden = !stop.hidden;
-			draft.disabled = busy || readonly || exits.wait();
+			draft.disabled = busy || readonly || exits.wait() || tail.busy();
 			const actionText = busy ? '正在应用…' : saved.enabled ? '保存并应用' : '保存并启用';
 			if (enable.textContent !== actionText || !enable.querySelector('svg'))
 				enable.replaceChildren(icon(busy ? 'loader' : 'check'), actionText);
 			enable.setAttribute('aria-busy',String(busy));
-			enable.disabled = busy || readonly || !s.core || exits.wait();
+			enable.disabled = busy || readonly || !s.core || exits.wait() || tail.busy();
 			updateDraft();
 		}
 		function resetFields() {
@@ -802,6 +835,7 @@ return view.extend({
 			clear.box.checked = false;
 			requestedUDP = udp.value = saved.udp;
 			dns.value = saved.dns;
+			syncTailOptions(saved.mode==='tailscale'?saved.primaryId:'');previousTail=tailSelect.value;
 			profiles.reset(saved.profiles);policy.reset(saved.routing);
 			protect.box.checked = !!saved.protect;
 			syncInterfaces(defaultDevice());
@@ -829,7 +863,10 @@ return view.extend({
 				mac.focus();
 				throw new Error('请点击「添加」确认手动填写的 MAC，或清空该输入框。');
 			}
-			if (subMode()) {
+			if(mode==='tailscale'){
+				if(!tailSelect.value){shell.visit('tailscale');throw new Error('请添加并选择一个 Tailscale 主出口。');}
+				next.primaryId=tailSelect.value;
+			}else if (subMode()) {
 				next.selection=exits.selection();
 			} else if (mode === 'mihomo') {
 				if (raw.value.trim() && !nodes.length) {
@@ -921,7 +958,7 @@ return view.extend({
 			[iface,'lan'],[udp,null],[dns,null]
 		]) styleControl(control, glyph);
 		const traffic=flow.create({el,icon,button,clients:()=>saved.macs.map(mac=>({...(inventory.devices?.find(d=>d.mac===mac)||{mac}),name:saved.profiles?.[mac]?.alias||inventory.devices?.find(d=>d.mac===mac)?.name})),visit:(key,mac)=>shell.visit(key,mac)});
-		shell=admin.create({traffic,profiles,diagnose,root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
+		shell=admin.create({traffic,profiles,diagnose,tail,root,state,coreState,stop,logCount,tracker,left,right,settings,stack,advanced,policy,exits,
 			coreNote,footer,actions,error,el,button,describe,icon,readonly,
 			saved:()=>saved,status:()=>status,busy:()=>busy,enable:()=>apply('enable'),
 			extra:n=>actions.querySelector('.pp-controls').prepend(n),clients:()=>[...(inventory.devices||[]),...[...selected].filter(mac=>!inventory.devices?.some(d=>d.mac===mac)).map(mac=>({mac}))].map(named),
@@ -939,6 +976,7 @@ return view.extend({
 			const before = saved.revision;
 			try {
 				const s = await getStatus();
+				await tail.poll();
 				if(!busy&&before===saved.revision&&!exits.wait()&&!root.querySelector('dialog[open]')){
 					if(s.revision!=null&&s.revision!==saved.revision){
 						if(!isDirty()||s.dynamic?.from===before&&s.dynamic?.revision===s.revision&&s.dynamic?.changed){

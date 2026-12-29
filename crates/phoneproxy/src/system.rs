@@ -183,7 +183,8 @@ pub fn ensure_core() -> Result<PathBuf> {
 
 pub fn core_command(core: &Path, dir: &Path) -> Command {
     let mut cmd = command(core.to_str().expect("static executable path"));
-    cmd.env("GOMEMLIMIT", "40MiB")
+    cmd.env("SAFE_PATHS", crate::tailnet::ROOT)
+        .env("GOMEMLIMIT", "40MiB")
         .env("GOGC", "60")
         .env("GOMAXPROCS", "2")
         .arg("-d")

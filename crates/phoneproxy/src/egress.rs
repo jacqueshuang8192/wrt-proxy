@@ -48,8 +48,11 @@ pub fn target_alias(id: &str) -> String {
         alias(id)
     }
 }
+fn node_id(id: &str) -> bool {
+    subscription::valid_id(id) || crate::tailnet::valid(id)
+}
 pub fn is_ref(id: &str) -> bool {
-    group_id(id) || subscription::valid_id(id)
+    group_id(id) || node_id(id)
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -189,7 +192,7 @@ impl Plan {
             return Err("运行配置最多引用 64 个不同的订阅节点。");
         }
         for id in references {
-            if !subscription::valid_id(&id) || !c.snapshots.contains_key(&id) {
+            if !node_id(&id) || !c.snapshots.contains_key(&id) {
                 return Err("所选节点不存在，请重新选择。");
             }
             if self.members.contains(&id) && c.node.as_ref() == c.snapshots.get(&id) {
@@ -210,17 +213,20 @@ pub fn hydrate(next: &mut Config, old: &Config) -> Result<()> {
         plan.members.retain(|m| m != id);
     }
     let ids = plan.references(next);
-    if ids.len() > 64 || ids.iter().any(|id| !subscription::valid_id(id)) {
+    if ids.len() > 64 || ids.iter().any(|id| !node_id(id)) {
         return Err("请选择有效的出口节点，最多 64 个。");
     }
     let extra = ids
         .iter()
-        .filter(|id| !old.snapshots.contains_key(*id))
+        .filter(|id| !crate::tailnet::valid(id) && !old.snapshots.contains_key(*id))
         .cloned()
         .collect::<Vec<_>>();
     let mut snapshots = subscription::lookup_many(&extra)?;
     for id in ids {
-        if let Some(node) = old.snapshots.get(&id) {
+        if crate::tailnet::valid(&id) {
+            let exit = crate::tailnet::lookup(&id)?;
+            snapshots.insert(id, exit);
+        } else if let Some(node) = old.snapshots.get(&id) {
             snapshots.insert(id, node.clone());
         }
     }
@@ -270,7 +276,11 @@ pub fn validate(c: &mut Config) -> Result<()> {
         } else {
             Udp::Block
         };
-        *node = clean_node(Mode::Subscription, udp, node.take())?;
+        if crate::tailnet::valid(id) {
+            crate::tailnet::snapshot(id, node)?;
+        } else {
+            *node = clean_node(Mode::Subscription, udp, node.take())?;
+        }
     }
     Ok(())
 }
@@ -313,6 +323,9 @@ pub fn names(c: &Config) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if let Some(n) = &c.node {
         out.insert("PP_MAIN".into(), node_name(n));
+        if let Some(id) = c.primary_id.as_ref().filter(|id| crate::tailnet::valid(id)) {
+            out.insert(alias(id), node_name(n));
+        }
         if c.egress
             .as_ref()
             .is_none_or(|p| p.strategy == Strategy::Single)
@@ -352,16 +365,41 @@ fn group_config(
     out
 }
 
+pub fn used_nodes(c: &Config) -> BTreeSet<String> {
+    let Some(p) = &c.egress else {
+        return BTreeSet::new();
+    };
+    let mut used = p.active_targets(c);
+    if p.strategy != Strategy::Single {
+        used.extend(p.members.iter().cloned());
+    }
+    for g in &p.groups {
+        if used.contains(&g.id) {
+            used.extend(g.members.iter().cloned());
+        }
+    }
+    used
+}
+fn primary_name(c: &Config) -> String {
+    c.primary_id
+        .as_deref()
+        .filter(|v| crate::tailnet::valid(v))
+        .map(alias)
+        .unwrap_or_else(|| "PP_MAIN".into())
+}
 pub fn configure(c: &Config, v: &mut Value) {
     let Some(plan) = &c.egress else { return };
     let mut proxies = vec![v["proxies"][0].clone()];
     let mut groups = Vec::new();
-    let mut used = plan.active_targets(c);
-    if plan.strategy != Strategy::Single {
-        proxies[0]["name"] = json!("PP_MAIN");
-        let mut members = vec!["PP_MAIN".to_string()];
-        members.extend(plan.members.iter().map(|id| alias(id)));
-        used.extend(plan.members.iter().cloned());
+    let used = used_nodes(c);
+    // A single tsnet identity must never be opened twice by different aliases.
+    if plan.strategy != Strategy::Single || c.mode == Mode::Tailscale {
+        let primary = primary_name(c);
+        proxies[0]["name"] = json!(primary);
+        let mut members = vec![primary];
+        if plan.strategy != Strategy::Single {
+            members.extend(plan.members.iter().map(|id| alias(id)));
+        }
         groups.push(group_config(
             "PhoneProxy",
             plan.strategy,
@@ -375,7 +413,6 @@ pub fn configure(c: &Config, v: &mut Value) {
         if !used.contains(&g.id) {
             continue;
         }
-        used.extend(g.members.iter().cloned());
         groups.push(group_config(
             &target_alias(&g.id),
             g.strategy,
@@ -388,6 +425,9 @@ pub fn configure(c: &Config, v: &mut Value) {
         v["proxy-groups"] = Value::Array(groups);
     }
     for id in used.iter().filter(|k| !group_id(k)) {
+        if c.mode == Mode::Tailscale && c.primary_id.as_ref() == Some(id) {
+            continue;
+        }
         let mut node = c.snapshots[id].clone();
         node["name"] = json!(alias(id));
         if c.any_udp() && node["udp"].is_null() {
@@ -443,7 +483,7 @@ pub fn group_status(c: &Config, proxies: &Value) -> Value {
     let mut base = if plan.strategy == Strategy::Single {
         json!({"strategy":"single"})
     } else {
-        let mut members = vec![("primary".to_owned(), "PP_MAIN".to_owned())];
+        let mut members = vec![("primary".to_owned(), primary_name(c))];
         members.extend(plan.members.iter().map(|id| (id.clone(), alias(id))));
         summary("PhoneProxy", plan.strategy, members)
     };

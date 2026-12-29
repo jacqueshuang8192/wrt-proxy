@@ -61,7 +61,7 @@ impl Listeners {
                 if !tcp
                     && matches!(
                         *p,
-                        crate::rules::SOCKS | crate::activity::PROBE_PORT | 18141..=18172
+                        crate::rules::SOCKS | crate::activity::PROBE_PORT | 18141..=18172 | crate::tailnet::FIRST..=crate::tailnet::LAST
                     )
                 {
                     return true;

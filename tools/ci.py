@@ -134,6 +134,27 @@ class Guest:
             raise RuntimeError('Invalid bundled GeoIP/GeoSite data or initial strategy')
         if initial['config']['enabled'] or initial['status']['state'] != 'stopped':
             raise RuntimeError('New installs must not proxy any client')
+        if initial.get('tailscale') != []:
+            raise RuntimeError('No Tailscale identity may be created on install')
+        def tail(op, **args):
+            return json.loads(self.run('ubus call phoneproxy tailop ' + shlex.quote(
+                json.dumps(dict(op=op, **args)))))
+        for address in ('192.168.1.1', '127.0.0.1', 'auto:other', '100.100.100.100'):
+            if tail('add', name='invalid', exit=address)['ok']:
+                raise RuntimeError('Invalid exit address accepted')
+        entry = tail('add', name='Offline fixture', exit='100.64.0.2')['node']
+        listing = json.loads(self.run('ubus call phoneproxy tailscale'))
+        if (len(listing['nodes']) != 1 or listing['nodes'][0]['session']['saved']
+                or listing['nodes'][0]['used'] or 'auth-key' in str(listing)):
+            raise RuntimeError('Unrequested Tailscale login or incorrect state')
+        req = dict(initial['config'], enabled=True, mode='tailscale', primaryId=entry['id'],
+                   macs=['02:00:00:00:01:07'])
+        reply = json.loads(self.run('ubus call phoneproxy save ' + shlex.quote(
+            json.dumps({'config':json.dumps(req)}))))
+        if reply.get('ok') is not False or '授权' not in reply.get('error', ''):
+            raise RuntimeError('Unapproved Tailscale entry could be activated')
+        if not tail('remove', id=entry['id']).get('ok') or self.info()['config'] != initial['config']:
+            raise RuntimeError('Independent Tailscale inventory changed default routing')
         if initial['config'].get('profiles') != {} or initial['feeds']:
             raise RuntimeError('New installs must not create profiles or subscriptions')
         empty = json.loads(self.run("ubus call phoneproxy candidates " + shlex.quote(json.dumps({
